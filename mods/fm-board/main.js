@@ -3274,7 +3274,7 @@ export default class FmBoard extends View {
   }
 
   // Brings a card's column on screen in the stacked board, or its entry (a card, a topic group,
-  // or a Held group) in its column's list; the handles reveal a direct child by index.
+  // or a Held or Later group) in its column's list; the handles reveal a direct child by index.
   scrollToCard(card) {
     const key = card.key;
     if ((this.size?.width ?? Infinity) < STACK_BELOW_PX) {

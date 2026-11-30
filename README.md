@@ -31,12 +31,25 @@ The Board is reached through the separate leader-key mod (herdr-leader-keys): `C
 
 ### Captain's Call decision popup (`fm-decisions`)
 
-`fm-decisions` is an independent List-first dialog overlay for the Board's pending actionable captain holds (`Answer now`). It adds a **Captain's Call Decisions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`) and can be bound in `keys.json` to `Cmd+K` (`"cmd-k": "mod.open:fm-decisions"`, unused in Herdr 0.1.18 macOS defaults):
+`fm-decisions` is an independent List-first dialog overlay for the Board's pending actionable captain holds (`Answer now`). It adds a **Captain's Call Decisions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`).
 
-- Opens to a numbered list showing each pending hold's project and any available priority or wait age from the existing snapshot (never inventing unavailable context or urgency).
+Installing the mod binds no key. To open it with `Cmd+K`, first check that your Herdr home's `keys.json` has no `cmd-k` entry in any section (Herdr 0.1.18's macOS defaults have none), then add this one entry to its `global` section yourself, without removing anything:
+
+```json
+"cmd-k": "mod.open:fm-decisions"
+```
+
+Pressing `Cmd+K` again closes the popup.
+
+- Opens to a numbered list showing each pending hold's project and any available priority or wait age from the existing snapshot (never inventing unavailable context or urgency). The detail page shows the complete hold reason, and for a topic each distinct reason with its tasks.
 - `1`–`9` (outside the free-text editor), `j`/`k` or `Down`/`Up` + `Enter`, or clicking a row opens its detail page; `Backspace` / `Left` (outside the editor) or `← Decision inbox` returns to the list; `r` refreshes; `Esc` or `×` closes the dialog.
 - Numbers are navigation only: drafting a preset option or multiline free-text reply routes strictly by stable task identity (`[Board answer] <task-ids>: ... `) into the verified live Firstmate terminal input without pressing Enter or merging PRs.
-- Distinguishes a drafted reply (`Drafted · waiting`) from an authoritatively recorded backlog resolution (`Recorded` only when a fresh `fm-fleet-snapshot.v1` refresh carries a new `fm-captain-hold` resolution block with `Resolution mode: answered` or `released`). A vanished row, reconciliation close, deferred/waiting hold, or failed refresh stays explicitly `Unconfirmed`.
+- Distinguishes a drafted reply (`Drafted · waiting`) from an authoritatively recorded one. `Recorded` needs a fresh `fm-fleet-snapshot.v1` refresh in which every covered task carries a new `fm-captain-hold` resolution of that same hold, with `Resolution mode: answered` or `released` and the drafted reply as its text. A vanished row, a different answer, a reconciliation close, a deferred, re-held, or reworded hold, or a changed task body shows `Unconfirmed`; a failed refresh keeps the last status with a note that it is unconfirmed.
+- A re-held or reworded hold, or a topic whose tasks changed, opens as a fresh decision without the earlier choice, text, or status. Reply state lasts only while the popup is open.
+- `Esc` and `×` wait while a draft is being pasted and the clipboard restored. Clicking beside the popup, `Cmd+K`, or quitting can still close it then, which may leave the draft on the clipboard.
+
+### Board focus and look
+
 When the Board or one of its inputs holds keyboard focus, `fm-board` outlines its full perimeter with a 1px `accent` border (radius `10`, matching the terminal pane over the unfocused `border` outline with no layout shift). The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
 
 The board uses the Ledger look it shares with the separate PR viewer mod: hairline-ruled headings, columns split by hairlines, a status-colored bar on each card's left edge, and Geist Mono for counts and ids.

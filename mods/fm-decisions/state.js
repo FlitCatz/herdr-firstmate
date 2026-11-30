@@ -2,6 +2,7 @@
 // Uses only the existing fm-fleet-snapshot.v1 contract — no new storage or sync schema.
 
 const CONTROL_AND_BREAKS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+const HOLD_STAMP = /^Captain hold set:/;
 const RESOLUTION_HEADER = /^Resolution recorded by fm-(captain|decision)-hold\.$/;
 const ANSWER_MODES = new Set(["answered", "released"]);
 const RECONCILE_MODES = new Set(["reconciled", "forge-closed", "forge-released"]);
@@ -39,14 +40,13 @@ export function koreaDate(ms) {
  * Formats how long a hold has waited from hold_set (UTC ISO or YYYY-MM-DD) or since date.
  * Returns "" when no valid timestamp exists (never invents an age or urgency).
  * @param {string | null | undefined} stamp
- * @param {number} [now]
+ * @param {number} now
  */
-export function waitAge(stamp, now = Date.now()) {
-  if (typeof stamp !== "string" || !stamp.trim()) return "";
-  const trimmed = stamp.trim();
-  const ms = Date.parse(trimmed);
+export function waitAge(stamp, now) {
+  if (typeof stamp !== "string") return "";
+  const ms = Date.parse(stamp);
   if (Number.isNaN(ms)) return "";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(stamp)) {
     const days = Math.round((Date.parse(koreaDate(now)) - ms) / 86400000);
     return days <= 0 ? "today" : `${days}d`;
   }
@@ -104,74 +104,67 @@ function isActionableHold(record, task) {
   const state = task?.current_state?.state;
   if (state === "failed" || state === "done" || record.state === "done") return false;
   if (task?.hints?.pending_decision || task?.hints?.blocked_event) return false;
-  if (state === "unknown") {
-    if (task?.core_status === "working") return false;
-    const last = /^([a-z-]+)/.exec(task?.hints?.last_event_text ?? "")?.[1];
-    if (["done", "needs-decision", "blocked", "paused", "working", "resolved"].includes(last ?? "")) return false;
-  } else if (["blocked", "paused", "parked", "unknown", "working"].includes(state ?? "")) {
-    return false;
-  }
+  if (["blocked", "paused", "parked", "unknown", "working"].includes(state)) return false;
   if (record.state !== "queued") return false;
   if (record.hold_kind === "future") return false;
   if (!record.hold_reason) return false;
   return holdGroupOf(record) === "now";
 }
 
+function bodyLinesOf(record) {
+  return (record?.body_lines ?? []).map((l) => String(l ?? "").trim());
+}
+
+function holdReasonOf(record) {
+  return String(record?.hold_reason ?? "").trim();
+}
+
+// Identifies one hold of a task, not just the task: fm-captain-hold gives every re-hold a new
+// stamp, and an unstamped hold is told apart by how many resolutions the task already carries.
+function holdInstance(record) {
+  const lines = bodyLinesOf(record);
+  return JSON.stringify([
+    record.id,
+    record.hold_set ?? lines.filter((l) => RESOLUTION_HEADER.test(l)).length,
+    holdReasonOf(record),
+  ]);
+}
+
 /**
- * Extracts authoritative fm-captain-hold / fm-decision-hold resolution blocks from a backlog
- * record's body_lines as projected in fm-fleet-snapshot.v1.
- * @param {string[] | null | undefined} bodyLines
+ * Reads the single resolution block fm-captain-hold prepended to the body a held task had when its
+ * reply was drafted. The snapshot drops blank lines, so only that earlier body shows where the
+ * block ends; returns null when the rest of the body is not exactly the earlier one.
+ * @param {string[]} heldBody the held task's body lines without the leading hold stamp
+ * @param {any} record
  */
-export function parseResolutionRecords(bodyLines) {
-  const lines = Array.isArray(bodyLines) ? bodyLines.map((l) => String(l ?? "").trim()) : [];
-  const hasLeadingHoldStamp = /^Captain hold set:/.test(lines[0] ?? "");
-  const records = [];
-  let current = null;
-  let inDecision = false;
+export function newResolution(heldBody, record) {
+  const lines = bodyLinesOf(record);
+  const added = lines.length - heldBody.length;
+  if (added < 5 || heldBody.some((l, i) => l !== lines[added + i])) return null;
+  const [header, digest, mode, label, ...text] = lines.slice(0, added);
+  if (!RESOLUTION_HEADER.test(header) || text.some((l) => RESOLUTION_HEADER.test(l))) return null;
+  if (!digest.startsWith("Decision digest: ") || !mode.startsWith("Resolution mode: ")) return null;
+  return { mode: mode.slice("Resolution mode: ".length), label, text };
+}
 
-  const flush = () => {
-    if (!current) return;
-    records.push(current);
-    current = null;
-    inDecision = false;
-  };
+function oneLine(text) {
+  return text.replace(CONTROL_AND_BREAKS, " ").replace(/\s+/g, " ").trim();
+}
 
-  for (const line of lines) {
-    if (RESOLUTION_HEADER.test(line)) {
-      flush();
-      current = { digest: "", mode: "", selectedAnswer: "", decisionLines: [] };
-      continue;
-    }
-    if (!current) continue;
-    if (/^Captain hold set:/.test(line) || /^Captain hold origin:/.test(line)) {
-      flush();
-      continue;
-    }
-    if (line.startsWith("Decision digest: ")) {
-      current.digest = line.slice("Decision digest: ".length).trim();
-      inDecision = false;
-    } else if (line.startsWith("Resolution mode: ")) {
-      current.mode = line.slice("Resolution mode: ".length).trim();
-      inDecision = false;
-    } else if (line.startsWith("Selected answer: ")) {
-      current.selectedAnswer = line.slice("Selected answer: ".length).trim();
-      inDecision = false;
-    } else if (line === "Captain decision:" || line === "Reconciliation evidence:") {
-      inDecision = true;
-    } else if (inDecision && line) {
-      current.decisionLines.push(line);
-    }
-  }
-  flush();
-
-  const digests = records.map((r) => r.digest).filter(Boolean);
-  return { hasLeadingHoldStamp, records, digests };
+// The recorded wording when it is the drafted reply, else "".
+function matchingAnswer(entry, text) {
+  const last = text[text.length - 1];
+  const selected = last.startsWith("Selected answer: ") ? last.slice("Selected answer: ".length) : "";
+  const decision = (selected ? text.slice(0, -1) : text).join("\n");
+  const drafted = [entry.displayReply, entry.terminalLine].map(oneLine);
+  return [selected, decision].find((t) => t && drafted.includes(oneLine(t))) ?? "";
 }
 
 /**
  * Projects live actionable captain holds from fm-fleet-snapshot.v1, ordered longest-waiting first
  * (matching the Board's waitingHolds order). Groups explicit `[topic=<slug>]` holds under one
- * stable identity while keeping all covered task IDs in backlog order.
+ * stable identity while keeping all covered task IDs in backlog order. `stableKey` names the task
+ * or topic; `holdKey` names this particular hold of it, so reply state never outlives the hold.
  * @param {any} snapshot
  * @param {number} [nowMs]
  */
@@ -185,8 +178,8 @@ export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
     const record = rawRecords[i];
     const task = tasks.get(record.id) ?? null;
     if (!isActionableHold(record, task)) continue;
-    const holdReason = String(record.hold_reason ?? "").trim();
-    const decision = parseDecision(holdReason);
+    const holdReason = holdReasonOf(record);
+    const decision = parseDecision(record.hold_reason);
     const heldSince = record.hold_set ?? record.since ?? null;
     const parsedStamp = typeof heldSince === "string" ? Date.parse(heldSince) : NaN;
     actionable.push({
@@ -199,7 +192,8 @@ export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
       heldSince,
       stampMs: Number.isNaN(parsedStamp) ? Infinity : parsedStamp,
       backlogOrder: i,
-      baseline: parseResolutionRecords(record.body_lines),
+      instance: holdInstance(record),
+      body: bodyLinesOf(record).filter((l, n) => n > 0 || !HOLD_STAMP.test(l)),
     });
   }
 
@@ -220,24 +214,27 @@ export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
     const priorities = members.map((m) => m.priority).filter((p) => p !== null);
     const priority = priorities.length ? Math.min(...priorities) : null;
     const projects = [...new Set(members.map((m) => m.project).filter(Boolean))];
-    const baselines = Object.fromEntries(members.map((m) => [m.id, m.baseline]));
     const first = members[0];
     items.push({
       stableKey,
+      holdKey: [stableKey, ...members.map((m) => m.instance).sort()].join("\n"),
       topic: leadDecision?.topic ?? null,
       taskIds: members.map((m) => m.id),
       title: leadDecision?.topic ? (leadDecision.question || first.title) : first.title,
-      titles: members.map((m) => ({ id: m.id, title: m.title })),
+      members: members.map(({ id, title, holdReason, instance, body }) => ({ id, title, holdReason, instance, body })),
       project: projects[0] ?? "",
       projects,
       priority,
       heldSince: oldest.heldSince,
       waitAge: waitAge(oldest.heldSince, nowMs),
       holdReason: first.holdReason,
+      holdReasons: [...new Set(members.map((m) => m.holdReason))].map((text) => ({
+        text,
+        taskIds: members.filter((m) => m.holdReason === text).map((m) => m.id),
+      })),
       decision: leadDecision,
       stampMs: oldest.stampMs,
       backlogOrder: first.backlogOrder,
-      baselines,
     });
   }
 
@@ -255,121 +252,81 @@ export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
 export function formatAnswerDraft(taskIds, { choice, options = [], freeText = "" }) {
   const ids = Array.isArray(taskIds) ? taskIds.filter(Boolean) : [];
   if (!ids.length) return { ok: false, error: "No task identity available for this hold" };
-  const head = `[Board answer] ${ids.join(", ")}:`;
+  const draft = (displayReply) => ({
+    ok: true,
+    displayReply,
+    terminalLine: `${`[Board answer] ${ids.join(", ")}: ${displayReply}`.replace(CONTROL_AND_BREAKS, " ").trim()} `,
+    multilineFlattened: /[\r\n\u2028\u2029]/.test(displayReply),
+  });
 
   if (choice === "free") {
     const trimmed = String(freeText ?? "").trim();
-    if (!trimmed) return { ok: false, error: "Write a reply before drafting" };
-    const singleLine = trimmed.replace(CONTROL_AND_BREAKS, " ").replace(/ {2,}/g, " ").trim();
-    if (!singleLine) return { ok: false, error: "Write a reply before drafting" };
-    return {
-      ok: true,
-      displayReply: trimmed,
-      terminalLine: `${head} ${singleLine} `,
-      multilineFlattened: /[\r\n\u2028\u2029]/.test(trimmed),
-    };
+    if (!oneLine(trimmed)) return { ok: false, error: "Write a reply before drafting" };
+    return draft(trimmed);
   }
 
   const opt = options.find((o) => o.label === choice);
   if (!opt) return { ok: false, error: "Choose an option or write a reply" };
-  const rawAnswer = `${opt.label} (${opt.text})`;
-  const singleLine = rawAnswer.replace(CONTROL_AND_BREAKS, " ").trim();
-  return {
-    ok: true,
-    displayReply: rawAnswer,
-    terminalLine: `${head} ${singleLine} `,
-    multilineFlattened: false,
-  };
+  return draft(`${opt.label} (${opt.text})`);
+}
+
+function memberOutcome(entry, member, record, task) {
+  if (!record) return { kind: "missing", note: "No longer in backlog snapshot — recording unconfirmed" };
+  const reason = holdReasonOf(record);
+  // A done record keeps its last hold text but not the hold stamp.
+  if (reason && (reason !== member.holdReason || (record.state !== "done" && holdInstance(record) !== member.instance))) {
+    return { kind: "changed", note: "The hold was replaced after this draft — reply unconfirmed" };
+  }
+  if (isActionableHold(record, task)) return { kind: "waiting" };
+  if (record.state === "queued" && reason && (record.hold_kind === "future" || holdGroupOf(record) !== "now")) {
+    return { kind: "moved", note: "Hold moved to deferred or waiting — reply not recorded" };
+  }
+  const resolution = newResolution(member.body, record);
+  if (resolution && ANSWER_MODES.has(resolution.mode) && resolution.label === "Captain decision:") {
+    const text = matchingAnswer(entry, resolution.text);
+    if (text) return { kind: "recorded", mode: resolution.mode, text };
+    return { kind: "different", note: "The recorded answer does not match this draft — unconfirmed" };
+  }
+  if (resolution && RECONCILE_MODES.has(resolution.mode)) {
+    return { kind: "reconciled", note: `Closed via ${resolution.mode}, not a recorded captain answer — unconfirmed` };
+  }
+  return { kind: "missing", note: "No longer pending, but no new recorded answer receipt found — unconfirmed" };
 }
 
 /**
- * Reconciles session-tracked drafted replies against the latest snapshot (or refresh error).
- * Only promotes a reply to `"recorded"` when authoritative backlog resolution evidence proves
- * a new `answered` or `released` resolution block for every covered task ID.
+ * Reconciles drafted replies against the latest snapshot (or refresh error).
+ * Only promotes a reply to `"recorded"` when every covered task carries a new `answered` or
+ * `released` resolution of the drafted hold whose text is the drafted reply.
  * @param {Map<string, any>} trackedMap
  * @param {any} snapshot
  * @param {string | null} refreshError
  */
 export function reconcileTrackedDrafts(trackedMap, snapshot, refreshError) {
   const next = new Map();
-  if (!(trackedMap instanceof Map) || !trackedMap.size) return next;
-
-  if (refreshError || !snapshot) {
-    for (const [key, entry] of trackedMap.entries()) {
-      if (entry.status === "recorded") {
-        next.set(key, entry);
-      } else {
-        next.set(key, {
-          ...entry,
-          statusNote: `Refresh failed (${refreshError || "no snapshot"}) — reply status unconfirmed`,
-        });
-      }
-    }
-    return next;
-  }
-
-  const tasks = new Map((snapshot.tasks ?? []).map((t) => [t.id, t]));
+  const tasks = new Map((snapshot?.tasks ?? []).map((t) => [t.id, t]));
   const recordsById = new Map(
-    (snapshot.backlog?.records ?? []).filter((r) => r?.structured && r.id).map((r) => [r.id, r]),
+    (snapshot?.backlog?.records ?? []).filter((r) => r?.structured && r.id).map((r) => [r.id, r]),
   );
 
-  for (const [key, entry] of trackedMap.entries()) {
-    if (entry.status === "recorded") {
+  for (const [key, entry] of trackedMap) {
+    if (entry.status === "recorded" || entry.superseded) {
       next.set(key, entry);
       continue;
     }
+    if (refreshError || !snapshot) {
+      next.set(key, {
+        ...entry,
+        statusNote: `Refresh failed (${refreshError || "no snapshot"}) — reply status unconfirmed`,
+      });
+      continue;
+    }
 
-    const ids = Array.isArray(entry.taskIds) ? entry.taskIds : [];
-    const results = ids.map((id) => {
-      const record = recordsById.get(id);
-      const task = tasks.get(id) ?? null;
-      if (record && isActionableHold(record, task)) {
-        return { kind: "waiting" };
-      }
-      if (!record) {
-        return { kind: "missing", note: "No longer in backlog snapshot — recording unconfirmed" };
-      }
-      if (
-        record.state === "queued" &&
-        record.hold_reason &&
-        (record.hold_kind === "future" || holdGroupOf(record) !== "now")
-      ) {
-        return {
-          kind: "moved",
-          note: "Hold moved to deferred or waiting — reply not recorded",
-        };
-      }
-
-      const parsed = parseResolutionRecords(record.body_lines);
-      const baseline = entry.baselines?.[id] ?? { records: [], digests: [] };
-      const baseDigests = new Set(baseline.digests ?? []);
-      const baseCount = baseline.records?.length ?? 0;
-      const top = parsed.records[0] ?? null;
-      const isNew = Boolean(top) && !parsed.hasLeadingHoldStamp && (
-        top.digest ? !baseDigests.has(top.digest) : parsed.records.length > baseCount
-      );
-
-      if (isNew && ANSWER_MODES.has(top.mode)) {
-        return {
-          kind: "recorded",
-          mode: top.mode,
-          text: top.selectedAnswer || top.decisionLines.join("\n"),
-        };
-      }
-      if (isNew && RECONCILE_MODES.has(top.mode)) {
-        return {
-          kind: "reconciled",
-          note: `Closed via ${top.mode}, not a recorded captain answer — unconfirmed`,
-        };
-      }
-      return {
-        kind: "missing",
-        note: "No longer pending, but no new recorded answer receipt found — unconfirmed",
-      };
-    });
-
-    if (results.length && results.every((r) => r.kind === "recorded")) {
-      const first = results[0];
+    const results = entry.members.map((m) => memberOutcome(entry, m, recordsById.get(m.id), tasks.get(m.id)));
+    const changed = results.find((r) => r.kind === "changed");
+    if (changed) {
+      next.set(key, { ...entry, status: "unconfirmed", superseded: true, statusNote: changed.note });
+    } else if (results.every((r) => r.kind === "recorded")) {
+      const [first] = results;
       next.set(key, {
         ...entry,
         status: "recorded",
@@ -377,18 +334,13 @@ export function reconcileTrackedDrafts(trackedMap, snapshot, refreshError) {
         recordedText: first.text,
         statusNote: `Recorded in backlog (${first.mode})`,
       });
-    } else if (results.some((r) => r.kind === "waiting")) {
+    } else if (results.some((r) => r.note)) {
+      next.set(key, { ...entry, status: "unconfirmed", statusNote: results.find((r) => r.note).note });
+    } else {
       next.set(key, {
         ...entry,
         status: "drafted",
         statusNote: "Drafted in Firstmate input — waiting for Enter and backlog recording",
-      });
-    } else {
-      const reason = results.find((r) => r.note)?.note ?? "No longer in pending holds — recording unconfirmed";
-      next.set(key, {
-        ...entry,
-        status: "unconfirmed",
-        statusNote: reason,
       });
     }
   }
@@ -400,7 +352,7 @@ export function reconcileTrackedDrafts(trackedMap, snapshot, refreshError) {
  * Numbers 1-9 are navigation shortcuts only and are disabled whenever the free-text editor holds focus.
  * @param {{ view: "list" | "detail", cursorKey: string | null, selectedKey: string | null }} state
  * @param {{ key?: string, modifiers?: { control?: boolean, platform?: boolean, alt?: boolean, shift?: boolean } }} event
- * @param {{ stableKey: string }[]} items
+ * @param {{ holdKey: string }[]} items
  * @param {{ editorFocused: boolean }} opts
  */
 export function handlePopupKey(state, event, items, { editorFocused }) {
@@ -413,26 +365,26 @@ export function handlePopupKey(state, event, items, { editorFocused }) {
   if (!mod.shift && /^[1-9]$/.test(key)) {
     const target = items[Number(key) - 1];
     if (!target) return { action: "noop" };
-    return { action: "open-detail", key: target.stableKey };
+    return { action: "open-detail", key: target.holdKey };
   }
 
   if (state.view === "list") {
     if (key === "j" || key === "down") {
       if (!items.length) return { action: "noop" };
-      const idx = items.findIndex((x) => x.stableKey === state.cursorKey);
+      const idx = items.findIndex((x) => x.holdKey === state.cursorKey);
       const nextIdx = idx < 0 ? 0 : Math.min(items.length - 1, idx + 1);
-      return { action: "move-cursor", key: items[nextIdx].stableKey };
+      return { action: "move-cursor", key: items[nextIdx].holdKey };
     }
     if (key === "k" || key === "up") {
       if (!items.length) return { action: "noop" };
-      const idx = items.findIndex((x) => x.stableKey === state.cursorKey);
+      const idx = items.findIndex((x) => x.holdKey === state.cursorKey);
       const nextIdx = idx < 0 ? items.length - 1 : Math.max(0, idx - 1);
-      return { action: "move-cursor", key: items[nextIdx].stableKey };
+      return { action: "move-cursor", key: items[nextIdx].holdKey };
     }
     if (key === "enter") {
       if (!items.length) return { action: "noop" };
-      const target = items.find((x) => x.stableKey === state.cursorKey) ?? items[0];
-      return { action: "open-detail", key: target.stableKey };
+      const target = items.find((x) => x.holdKey === state.cursorKey) ?? items[0];
+      return { action: "open-detail", key: target.holdKey };
     }
     if (key === "r" && !mod.shift) return { action: "refresh" };
     return { action: "pass" };

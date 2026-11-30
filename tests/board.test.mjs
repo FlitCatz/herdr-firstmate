@@ -1873,7 +1873,7 @@ test("refresh bounds exec timeouts, clears loading after deadline, ignores stale
   const inboxSpawn = spawned.at(-1);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual([...view.cards.map((c) => c.id)], ["T4"], "cards update before the inbox stage finishes");
-  timers.at(-1).fn(cx);
+  timers.findLast((x) => x.ms === 15000).fn(cx);
   assert.equal(view.error, "refresh timed out");
   assert.equal(view.loading, false);
   assert.deepEqual([...view.cards.map((c) => c.id)], ["T4"]);

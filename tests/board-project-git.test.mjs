@@ -374,3 +374,75 @@ test("core.sshCommand reaches SSH only as accepted identity arguments", async (t
   assert.equal(lookups, 0);
   for (const path of [log, marker, join(root, "inherited")]) await assert.rejects(readFile(path), { code: "ENOENT" });
 });
+
+test("readProjectGit marks stagedOnly only when every dirty entry is staged, without extra Git calls", async (t) => {
+  const { root, git, remote, seed, exec: run, read } = await fixture(t);
+  const working = join(root, "working");
+  await git("clone", remote, working);
+  const mapping = { woodland: { origin: remote, path: working } };
+
+  // Clean working copy: no stagedOnly flag.
+  let statusCalls = 0;
+  const countingExec = (command, args, options) => {
+    if (args.includes("status")) statusCalls++;
+    return run(command, args, options);
+  };
+  assert.deepEqual((await read(mapping, countingExec)).get("woodland"), { ahead: 0, behind: 0, dirty: 0 });
+  assert.equal(statusCalls, 1, "clean check uses a single git status call");
+
+  // Staged-only modification, addition, deletion, and rename.
+  await writeFile(join(working, "staged.txt"), "staged\n");
+  await git("-C", working, "add", "staged.txt");
+  await git("-C", working, "mv", "old name", "renamed name");
+  statusCalls = 0;
+  assert.deepEqual((await read(mapping, countingExec)).get("woodland"), {
+    ahead: 0, behind: 0, dirty: 2, stagedOnly: true,
+  });
+  assert.equal(statusCalls, 1, "staged-only classification uses the same single git status call");
+
+  // Preserved when remoteChanged or lookup fails or branch has no upstream.
+  await git("-C", seed, "commit", "--allow-empty", "-m", "Remote ahead");
+  await git("-C", seed, "push");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: 0, behind: null, dirty: 2, stagedOnly: true, remoteChanged: true,
+    detail: "Fetch needed to determine the pull count",
+  });
+  await git("-C", working, "switch", "--detach");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: null, behind: null, dirty: 2, stagedOnly: true,
+    detail: "No current branch with an origin upstream",
+  });
+  await git("-C", working, "switch", "main");
+
+  // Mixed (staged + unstaged modification to same file): stagedOnly is absent.
+  await writeFile(join(working, "staged.txt"), "edited in worktree\n");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: 0, behind: null, dirty: 2, remoteChanged: true,
+    detail: "Fetch needed to determine the pull count",
+  });
+
+  // Unstaged-only modification: stagedOnly is absent.
+  await git("-C", working, "reset", "--hard", "-q");
+  await git("-C", working, "clean", "-fdq");
+  await writeFile(join(working, "old name"), "unstaged change\n");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: 0, behind: null, dirty: 1, remoteChanged: true,
+    detail: "Fetch needed to determine the pull count",
+  });
+
+  // Untracked-only: stagedOnly is absent.
+  await git("-C", working, "reset", "--hard", "-q");
+  await writeFile(join(working, "untracked.txt"), "new\n");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: 0, behind: null, dirty: 1, remoteChanged: true,
+    detail: "Fetch needed to determine the pull count",
+  });
+
+  // Staged + untracked (mixed): stagedOnly is absent.
+  await writeFile(join(working, "staged.txt"), "staged\n");
+  await git("-C", working, "add", "staged.txt");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: 0, behind: null, dirty: 2, remoteChanged: true,
+    detail: "Fetch needed to determine the pull count",
+  });
+});

@@ -351,6 +351,117 @@ test("A hung Git check ends on its deadline, and an empty registry read uses no 
   assert.equal(b.text("project-git-orchard-atlas"), "↑0 ↓0 ●0");
 });
 
+test("Projects Git indicators apply Files and Changes Git colors and keep tooltips unchanged", async () => {
+  const origin = "https://code.example.invalid/repo.git";
+  const commit = "a".repeat(40);
+  const remoteOnly = "b".repeat(40);
+  const colors = { foreground: "#fg", dim: "#dim", ansi1: "#red", ansi2: "#green" };
+  const b = await board({
+    projects: ["maple-staged", "birch-mixed", "cedar-untracked", "linden-unstaged", "alder-zero", "willow-unavailable"],
+    ui: { bottomTab: "projects" },
+    theme: colors,
+    gitMapping: {
+      "maple-staged": { origin, path: "/fictional/staged" },
+      "birch-mixed": { origin, path: "/fictional/mixed" },
+      "cedar-untracked": { origin, path: "/fictional/untracked" },
+      "linden-unstaged": { origin, path: "/fictional/unstaged" },
+      "alder-zero": { origin, path: "/fictional/zero" },
+      "willow-unavailable": { origin, path: "/fictional/unavailable" },
+    },
+    exec: async (command, args, opts) => {
+      const success = (stdout = "") => ({ code: 0, stdout });
+      const cwd = opts?.cwd ?? args[args.indexOf("-C") + 1] ?? "";
+      if (command === "/bin/pwd") return success(`${cwd}\n`);
+      if (args.includes("--git-common-dir")) return success("/fictional/git\n/fictional/git\n");
+      if (args.includes("config")) return success("core.repositoryformatversion\n0\0");
+      if (args.includes("get-url")) return success(cwd === "/fictional/unavailable" ? "wrong-origin\n" : `${origin}\n`);
+      if (args.includes("status")) {
+        if (cwd === "/fictional/staged") {
+          return success(`# branch.oid ${commit}\0# branch.head main\x001 A. N... 000000 100644 100644 ${"0".repeat(40)} ${commit} staged.txt\0`);
+        }
+        if (cwd === "/fictional/mixed") {
+          return success(`# branch.oid ${commit}\0# branch.head main\x001 A. N... 000000 100644 100644 ${"0".repeat(40)} ${commit} a.txt\x001 .M N... 100644 100644 100644 ${commit} ${commit} b.txt\0`);
+        }
+        if (cwd === "/fictional/untracked") {
+          return success(`# branch.oid ${commit}\0# branch.head main\0? draft.txt\0`);
+        }
+        if (cwd === "/fictional/unstaged") {
+          return success(`# branch.oid ${commit}\0# branch.head main\x001 .M N... 100644 100644 100644 ${commit} ${commit} b.txt\0`);
+        }
+        return success(`# branch.oid ${commit}\0# branch.head main\0`);
+      }
+      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\0refs/remotes/origin/main\n");
+      if (args.includes("--is-shallow-repository")) return success("false\n");
+      if (args.includes("ls-remote")) return success(`${cwd === "/fictional/untracked" ? remoteOnly : commit}\trefs/heads/main\n`);
+      if (args.includes("--verify") && !args.includes(`${remoteOnly}^{commit}`)) return success(`${commit}\n`);
+      if (args.includes("rev-list")) {
+        if (cwd === "/fictional/staged") return success("2\t0\n");
+        if (cwd === "/fictional/mixed") return success("0\t3\n");
+        if (cwd === "/fictional/untracked") return success("1\t0\n");
+        return success("0\t0\n");
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  await b.settle();
+
+  const findById = (node, id) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.node.id === id) return node.node;
+    for (const k of node.node.kids) {
+      const hit = findById(k, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const indicators = (name) => {
+    const group = findById(b.view.render({ notify() {} }), `project-git-${name}`);
+    assert.ok(group, `missing project-git-${name}`);
+    return {
+      tooltip: group.calls.find(([c]) => c === "tooltip")?.[1],
+      parts: group.kids.map((k) => [
+        k.node.kids.join(""),
+        k.node.calls.findLast(([c]) => c === "text_color")?.[1],
+      ]),
+    };
+  };
+
+  const verifyAll = () => {
+    const staged = indicators("maple-staged");
+    assert.deepEqual(staged.parts, [["↑2", "#green"], ["↓0", "#dim"], ["●1", "#green"]]);
+    assert.equal(staged.tooltip, "Commits to push: 2 · Commits to pull: 0 · Uncommitted changes: 1");
+
+    const mixed = indicators("birch-mixed");
+    assert.deepEqual(mixed.parts, [["↑0", "#dim"], ["↓3", "#red"], ["●2", "#red"]]);
+    assert.equal(mixed.tooltip, "Commits to push: 0 · Commits to pull: 3 · Uncommitted changes: 2");
+
+    const untracked = indicators("cedar-untracked");
+    assert.deepEqual(untracked.parts, [["↑1", "#green"], ["↓", "#red"], ["●1", "#red"]]);
+    assert.match(untracked.tooltip, /^Commits to push: 1 · Commits to pull: unknown · Uncommitted changes: 1 · Fetch needed/);
+
+    const unstaged = indicators("linden-unstaged");
+    assert.deepEqual(unstaged.parts, [["↑0", "#dim"], ["↓0", "#dim"], ["●1", "#red"]]);
+    assert.equal(unstaged.tooltip, "Commits to push: 0 · Commits to pull: 0 · Uncommitted changes: 1");
+
+    const zero = indicators("alder-zero");
+    assert.deepEqual(zero.parts, [["↑0", "#dim"], ["↓0", "#dim"], ["●0", "#dim"]]);
+    assert.equal(zero.tooltip, "Commits to push: 0 · Commits to pull: 0 · Uncommitted changes: 0");
+
+    const unavailable = indicators("willow-unavailable");
+    assert.deepEqual(unavailable.parts, [["↑–", "#dim"], ["↓–", "#dim"], ["●–", "#dim"]]);
+    assert.equal(unavailable.tooltip, "Commits to push: unknown · Commits to pull: unknown · Uncommitted changes: unknown · Origin does not match the mapping");
+  };
+
+  const rootNode = b.items.find((item) => item.id === "root");
+  const resize = rootNode.calls.find(([name]) => name === "on_size_change")[1];
+  resize({ width: 850 }, { notify() {} });
+  b.redraw();
+  verifyAll();
+  resize({ width: 350 }, { notify() {} });
+  b.redraw();
+  verifyAll();
+});
+
 // Arrays the Board builds belong to its own context; these copy them so they compare as plain arrays.
 const matches = (view) => Array.from(view.matchIds());
 const labels = (sources) => Array.from(sources, (s) => s.label);

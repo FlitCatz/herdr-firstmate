@@ -10,6 +10,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, h_resizable, resizable_panel, ScrollHandle, Popover } from "gpui-base";
 import { exec, pickFolder, props, readTextFile, watchFolder, theme, settings, run, focused, terminals, checking, appHome, layout, setShared, nextCommand } from "herdr";
 import { FolderViewer } from "./viewer.js";
+import { readProjectGit } from "./project-git.js";
 
 // Board text follows the terminal font size and grows as the Board widens. The sizes below
 // were drawn for Herdr's default 14px terminal font. At the stacking width they keep that
@@ -19,6 +20,7 @@ const DESIGN_FONT_PX = 14;
 const LARGEST_TEXT_PX = 12;
 const GROW_FULL_PX = 1600;
 const REFRESH_FALLBACK_MS = 30000;
+const PROJECT_GIT_REFRESH_MS = 180000;
 const REFRESH_TIMEOUT_MS = 15000;
 const FM_EXEC_TIMEOUT_MS = 10000;
 const CORE_STATUS_TIMEOUT_MS = 3000;
@@ -1245,6 +1247,7 @@ export default class FmBoard extends View {
     const ui = props()?.ui ?? {};
     this.cards = null; this.graph = null; this.graphCards = undefined; this.chainLayouts = new Map();
     this.projects = []; this.requests = []; this.ready = null;
+    this.projectGit = new Map(); this.projectGitLoading = false; this.projectGitStarted = -Infinity;
     this.checks = null; this.lastCheckSweep = null; this.checksFailed = false;
     this.error = null; this.notice = ""; this.generated = ""; this.loading = false; this.last = 0;
     /** @type {{ timer: import("gpui-kit").Task | null } | null} */
@@ -1619,6 +1622,7 @@ export default class FmBoard extends View {
         const projects = parseRegistry(await readTextFile(`${home()}/data/projects.md`));
         if (!isCurrent()) return;
         this.projects = projects;
+        this.refreshProjectGit(cx, snapshot.roots?.projects);
         // An empty registry is more likely a bad read than every project removed, so it frees nothing.
         if (this.projects.length) this.updateColors([], new Set(this.projectNames()));
         const inbox = await this.loadInbox(isCurrent);
@@ -1638,6 +1642,19 @@ export default class FmBoard extends View {
       this.activeRefresh = null;
       this.loading = false; this.last = Date.now();
       cx.notify();
+    });
+  }
+
+  refreshProjectGit(cx, projectRoot) {
+    if (this.projectGitLoading || Date.now() - this.projectGitStarted < PROJECT_GIT_REFRESH_MS) return;
+    this.projectGitLoading = true;
+    this.projectGitStarted = Date.now();
+    const names = this.projects.map((project) => project.name);
+    // Keep network work outside the 15-second Board refresh deadline.
+    cx.spawn(async (cx) => {
+      try { this.projectGit = await readProjectGit(exec, readTextFile, home(), names, projectRoot); }
+      catch { this.projectGit = new Map(); }
+      finally { this.projectGitLoading = false; cx.notify(); }
     });
   }
 
@@ -1837,7 +1854,8 @@ export default class FmBoard extends View {
     const counts = COLUMNS.filter((c) => c.id !== "done")
       .map((c) => [c.title, mine.filter((m) => m.column === c.id).length])
       .filter(([, n]) => n > 0).map(([title, n]) => `${title} ${n}`).join(" · ");
-    const compact = (this.size?.width ?? Infinity) < this.fs(PROJECT_ROW_INLINE_PX);
+    const git = this.projectGit.get(p.name);
+    const compact = (this.size?.width ?? Infinity) < this.fs(git ? PROJECT_ROW_INLINE_PX + 96 : PROJECT_ROW_INLINE_PX);
     const name = div().min_w(0).text_size(this.fs(12)).text_color(t.foreground).child(p.name);
     const mode = this.projectModeTag(p, t, compact);
     const taskCounts = div().flex_shrink(1).min_w(0).truncate().text_size(this.fs(11)).text_color(t.dim)
@@ -1850,14 +1868,16 @@ export default class FmBoard extends View {
       .child(name.flex_shrink(1).truncate())
       .child(mode)
       .when(p.yolo, (el) => el.child(this.projectAutoMergeTag(p, t))))
+      .when(Boolean(git), (el) => el.child(this.projectGitCounts(p.name, git, t)))
       .child(taskCounts);
     title.child(this.viewButton(p.name, t)).child(this.terminalButton(p.name, t));
 
-    // The second line gives the mode room before task counts and lets the badges wrap on smaller panels.
+    // The second line gives the mode and Git counts room to wrap on smaller panels.
     const summary = compact ? v_flex().gap(2).child(title)
       .child(h_flex().pl(this.fs(38) + 18).gap(6).items_center().flex_wrap()
         .child(mode)
         .when(p.yolo, (el) => el.child(this.projectAutoMergeTag(p, t)))
+        .when(Boolean(git), (el) => el.child(this.projectGitCounts(p.name, git, t)))
         .child(taskCounts.flex_1())) : title;
     const row = v_flex().gap(4)
       .child(summary.id(`project-${p.name}`).cursor_pointer().hover((s) => s.opacity(0.75))
@@ -1878,6 +1898,19 @@ export default class FmBoard extends View {
       .child(this.showOnBoardButton(p.name, t))
       .child(this.button(`dir-${p.name}`, "Open folder", t, () => { exec("open", [`${home()}/projects/${p.name}`]); }))
       .child(this.button(`rm-${p.name}`, "Remove from firstmate", t, (cx) => { this.confirm = p.name; cx.notify(); })));
+  }
+
+  projectGitCounts(name, git, t) {
+    const counts = [
+      ["↑", git.ahead, "Commits to push"],
+      ["↓", git.behind, "Commits to pull"],
+      ["●", git.dirty, "Uncommitted changes"],
+    ];
+    const description = counts.map(([, n, label]) => `${label}: ${n ?? "unknown"}`).join(" · ");
+    return h_flex().id(`project-git-${name}`).flex_none().gap(5).items_center()
+      .font_family(DATA_FONT).text_size(this.fs(11)).tooltip(git.detail ? `${description} · ${git.detail}` : description)
+      .children(counts.map(([symbol, n]) => div().text_color(n > 0 ? t.foreground : t.dim)
+        .child(`${symbol}${n ?? "–"}`)));
   }
 
   // The filled delivery-mode chip and outlined Auto-merge tag have distinct treatments.

@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import vm from "node:vm";
 import * as highlight from "../mods/fm-board/highlight.js";
+import { readProjectGit } from "../mods/fm-board/project-git.js";
 
 const runFile = promisify(execFile);
 
@@ -93,7 +94,7 @@ function geometry(items) {
 }
 
 // The Board with the fixture loaded, as Herdr would run it with the preview props.
-async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, terminals = [], focusedTarget = null, stubInsert = true } = {}) {
+async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, terminals = [], focusedTarget = null, stubInsert = true, gitMapping = null } = {}) {
   // The registry the Board reads; tests change it, then reload.
   const registry = { projects: projects ?? ["maple-workshop", "orchard-atlas"], fails: registryFails };
   const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
@@ -132,6 +133,7 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
     h_resizable: element, resizable_panel: element, Popover: { new: (popId) => element().popover_id(popId) }, InputState: { new: input },
     ScrollHandle: { new: () => { const handle = { scroll_to_item(idx) { scrolled.push({ handle, idx }); } }; return handle; } },
     FolderViewer: class { constructor() { this.root = null; } close() { this.root = null; } },
+    readProjectGit,
     props: () => ({ home: HOME, ...(preview ? { snapshot_file: snapshotFile } : {}), collapsed: [], ui }),
     checking: () => checkMode,
     theme: () => theme, settings: () => ({ font_size: 14 }), terminals: () => terminals,
@@ -151,6 +153,7 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
         return prViewer ? "{}" : null;
       }
       if (file === snapshotFile) return customSnapshot ? JSON.stringify(customSnapshot) : readFile(file, "utf8");
+      if (gitMapping && file === `${HOME}/config/board-project-git.json`) return JSON.stringify(gitMapping);
       if (file === `${HOME}/data/projects.md`) {
         if (registry.fails) throw new Error("registry unreadable");
         return registry.projects.map((name) => `- ${name} - Fictional project.\n`).join("");
@@ -241,6 +244,47 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
     },
   };
 }
+
+test("the Projects row renders Git counts, distinguishes unknown values, and omits the group for unmapped rows", async () => {
+  const origin = "https://code.example.invalid/maple-workshop.git";
+  const commit = "a".repeat(40);
+  const b = await board({
+    projects: ["maple-workshop", "orchard-atlas", "birch-ledger"],
+    ui: { bottomTab: "projects" },
+    gitMapping: {
+      "maple-workshop": { origin, path: "/fictional/workshop" },
+      "birch-ledger": { origin, path: "/fictional/ledger" },
+    },
+    exec: async (command, args, opts) => {
+      const success = (stdout = "") => ({ code: 0, stdout });
+      if (command === "/bin/pwd") return success(`${opts.cwd}\n`);
+      if (args.includes("get-url")) return success(args.includes("/fictional/ledger") ? "wrong-origin\n" : `${origin}\n`);
+      if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0? new.txt\0`);
+      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\n");
+      if (args.includes("--is-shallow-repository")) return success("false\n");
+      if (args.includes("fetch")) return success();
+      if (args.includes("rev-list")) return success("2\t0\n");
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  await b.settle();
+  b.redraw();
+  const root = b.items.find((item) => item.id === "root");
+  const resize = root.calls.find(([name]) => name === "on_size_change")[1];
+  const workshop = "project-git-maple-workshop";
+  const verify = () => {
+    assert.equal(b.text(workshop), "↑2 ↓0 ●1");
+    assert.ok(b.items.find((item) => item.id === "project-maple-workshop").childIds.includes(workshop));
+    assert.equal(b.text("project-git-birch-ledger"), "↑– ↓– ●–");
+    assert.equal(b.text("project-git-orchard-atlas"), undefined);
+    assert.equal(b.items.find((item) => item.id === workshop).calls.find(([name]) => name === "tooltip")[1],
+      "Commits to push: 2 · Commits to pull: 0 · Uncommitted changes: 1");
+  };
+  verify();
+  resize({ width: 360 }, { notify() {} });
+  b.redraw();
+  verify();
+});
 
 // Arrays the Board builds belong to its own context; these copy them so they compare as plain arrays.
 const matches = (view) => Array.from(view.matchIds());

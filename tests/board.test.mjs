@@ -248,12 +248,14 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
 test("the Projects row renders Git counts, distinguishes unknown values, and omits the group for unmapped rows", async () => {
   const origin = "https://code.example.invalid/maple-workshop.git";
   const commit = "a".repeat(40);
+  const remoteOnly = "b".repeat(40);
   const b = await board({
-    projects: ["maple-workshop", "orchard-atlas", "birch-ledger"],
+    projects: ["maple-workshop", "orchard-atlas", "birch-ledger", "cedar-notes"],
     ui: { bottomTab: "projects" },
     gitMapping: {
       "maple-workshop": { origin, path: "/fictional/workshop" },
       "birch-ledger": { origin, path: "/fictional/ledger" },
+      "cedar-notes": { origin, path: "/fictional/notes" },
     },
     exec: async (command, args, opts) => {
       const success = (stdout = "") => ({ code: 0, stdout });
@@ -262,9 +264,10 @@ test("the Projects row renders Git counts, distinguishes unknown values, and omi
       if (args.includes("config")) return success("core.repositoryformatversion\n0\0");
       if (args.includes("get-url")) return success(args.includes("/fictional/ledger") ? "wrong-origin\n" : `${origin}\n`);
       if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0? new.txt\0`);
-      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\n");
+      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\0refs/remotes/origin/main\n");
       if (args.includes("--is-shallow-repository")) return success("false\n");
-      if (args.includes("fetch")) return success(`= ${commit} ${commit} refs/fm-board/upstream\n`);
+      if (args.includes("ls-remote")) return success(`${args.includes("/fictional/notes") ? remoteOnly : commit}\trefs/heads/main\n`);
+      if (args.includes("--verify") && !args.includes(`${remoteOnly}^{commit}`)) return success(`${commit}\n`);
       if (args.includes("rev-list")) return success("2\t0\n");
       return { code: 1, stdout: "", stderr: "" };
     },
@@ -279,6 +282,9 @@ test("the Projects row renders Git counts, distinguishes unknown values, and omi
     assert.ok(b.items.find((item) => item.id === "project-maple-workshop").childIds.includes(workshop));
     assert.equal(b.text("project-git-birch-ledger"), "↑– ↓– ●–");
     assert.equal(b.text("project-git-orchard-atlas"), undefined);
+    assert.equal(b.text("project-git-cedar-notes"), "↑2 ↓ ●1");
+    assert.match(b.items.find((item) => item.id === "project-git-cedar-notes").calls.find(([name]) => name === "tooltip")[1],
+      /Fetch needed to determine the pull count/);
     assert.equal(b.items.find((item) => item.id === workshop).calls.find(([name]) => name === "tooltip")[1],
       "Commits to push: 2 · Commits to pull: 0 · Uncommitted changes: 1");
   };
@@ -292,7 +298,7 @@ test("A hung Git check ends on its deadline, and an empty registry read uses no 
   const origin = "https://code.example.invalid/maple-workshop.git";
   const commit = "a".repeat(40);
   const releases = [];
-  let fetchHangs = true;
+  let lookupHangs = true;
   const b = await board({
     ui: { bottomTab: "projects" },
     gitMapping: {
@@ -306,13 +312,14 @@ test("A hung Git check ends on its deadline, and an empty registry read uses no 
       if (args.includes("config")) return success("core.repositoryformatversion\n0\0");
       if (args.includes("get-url")) return success(`${origin}\n`);
       if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0`);
-      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\n");
+      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\0refs/remotes/origin/main\n");
       if (args.includes("--is-shallow-repository")) return success("false\n");
-      if (args.includes("fetch")) {
-        const fetched = success(`= ${commit} ${commit} refs/fm-board/upstream\n`);
-        // Settles only when released, as when ssh holds the output of a stopped fetch open.
-        if (fetchHangs && args.includes("/fictional/workshop")) return new Promise((resolve) => releases.push(() => resolve(fetched)));
-        return fetched;
+      if (args.includes("--verify")) return success(`${commit}\n`);
+      if (args.includes("ls-remote")) {
+        const result = success(`${commit}\trefs/heads/main\n`);
+        // Settles only when released, as when ssh holds the output of a stopped lookup open.
+        if (lookupHangs && args.includes("/fictional/workshop")) return new Promise((resolve) => releases.push(() => resolve(result)));
+        return result;
       }
       if (args.includes("rev-list")) return success("0\t0\n");
       return { code: 1, stdout: "", stderr: "" };
@@ -323,15 +330,15 @@ test("A hung Git check ends on its deadline, and an empty registry read uses no 
   b.timers.findLast(({ ms }) => ms > 10000 && ms < 15000).fn();
   await b.settle();
   b.redraw();
-  assert.equal(b.text("project-git-maple-workshop"), "↑– ↓– ●0");
+  assert.equal(b.text("project-git-maple-workshop"), "↑0 ↓– ●0");
   assert.equal(b.text("project-git-orchard-atlas"), "↑0 ↓0 ●0");
   releases[0]();
   await b.settle();
   b.redraw();
-  assert.equal(b.text("project-git-maple-workshop"), "↑– ↓– ●0", "a late result changes nothing");
+  assert.equal(b.text("project-git-maple-workshop"), "↑0 ↓– ●0", "a late result changes nothing");
 
   // A due pass that meets an empty registry read waits for the next good read.
-  fetchHangs = false;
+  lookupHangs = false;
   b.view.projectGitStarted = -Infinity;
   b.registry.projects = [];
   await b.reload();

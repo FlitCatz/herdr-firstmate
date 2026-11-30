@@ -49,7 +49,7 @@ The Commands section's Memo button saves what is typed in the field as a Firstma
 
 Below the board, one tab strip holds `Commands`, `Projects` (with its count of unhandled requests), and `Checks`, with supervision watcher status and the latest refresh time on its right.
 Each project row shows its delivery-mode chip and, when auto-merge is on, a small `Auto-merge` tag beside the project name on wide panels or below it on narrow panels.
-Mapped working copies also show `↑` commits to push, `↓` commits to pull, and `●` uncommitted changes. See [Projects Git status](RECIPE.md#projects-git-status) to opt in.
+Mapped working copies also show `↑` commits to push, `↓` commits to pull, and `●` uncommitted changes. A bare `↓` means the remote has a commit the working copy does not have yet. See [Projects Git status](RECIPE.md#projects-git-status) for the opt-in mapping and Git and Python prerequisites.
 The `Files` and `Open terminal` buttons stay on the title line.
 Left-clicking `Open terminal` opens a focused terminal tab at the project's folder, and right-clicking opens a `Split Vertical` / `Split Horizontal` / `New Tab` menu.
 Clicking the strip's open tab folds the group away, and the chosen tab is remembered. Dragging the `Files` split divider remembers its width locally across closes, reopens, and Herdr restarts (first open keeps the 1:1 default). The Checks tab lists `state/*.check.sh` filenames alongside the home-wide `state/.last-check` sweep time in local time (`Last sweep (all checks)`). Per-check running state, last-run time, and results are not recorded by Firstmate and are not displayed, and the Board never reads check scripts, outputs, or private check state directories.
@@ -58,5 +58,5 @@ Cmd/Ctrl-clicking an existing local Markdown file path (`.md`) printed in a Herd
 
 The preview is a headless render of an HTML replica of the board, using fictional projects and tasks.
 
-`node --test tests/` runs the tests; it needs only Node.js and Git, not Herdr. [RECIPE.md](RECIPE.md#done-when) lists what they check.
+`node --test tests/` runs the tests outside Herdr with Node.js, Git 2.45 or later, and Python 3. [RECIPE.md](RECIPE.md#done-when) lists what they check.
 This repository has no CI and declares that to no-mistakes in `.no-mistakes.yaml`.

@@ -1,13 +1,13 @@
 const GIT_TIMEOUT_MS = 3000;
-const FETCH_TIMEOUT_MS = 10000;
-const FETCH_CLEANUP_GRACE_MS = 2000;
+const LOOKUP_TIMEOUT_MS = 10000;
+const LOOKUP_CLEANUP_GRACE_MS = 2000;
 const EMPTY_COUNTS = { ahead: null, behind: null, dirty: null };
-const FETCHED_REF = "refs/fm-board/upstream";
+const COMMIT_ID = /^(?:[\da-f]{40}|[\da-f]{64})$/;
 const SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"];
 
-// Herdr's exec timeout stops only its direct child. Give fetch its own
+// Herdr's exec timeout stops only its direct child. Give the lookup its own
 // process group so Git transport helpers cannot hold its pipes open.
-const FETCH_WITH_DEADLINE = `
+const LOOKUP_WITH_DEADLINE = `
 import os
 import signal
 import subprocess
@@ -62,7 +62,7 @@ const GIT_ENV = [
   "-u", "GIT_COMMON_DIR", "-u", "GIT_INDEX_FILE", "-u", "GIT_OBJECT_DIRECTORY",
   "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "-u", "GIT_NAMESPACE",
   "-u", "GIT_CONFIG", "-u", "GIT_CONFIG_PARAMETERS", "-u", "GIT_QUARANTINE_PATH",
-  "GIT_CONFIG_COUNT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1",
+  "GIT_CONFIG_COUNT=0", "GIT_OPTIONAL_LOCKS=0",
   "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/false",
   `GIT_SSH_COMMAND=ssh ${SSH_OPTIONS.join(" ")}`,
   "GIT_ALLOW_PROTOCOL=file:git:http:https:ssh",
@@ -128,13 +128,17 @@ function dirtyFiles(records) {
 
 async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
   const gitArgs = [
-    "git", "-C", path, "--git-dir=.git", "--work-tree=.",
+    "git", "--no-lazy-fetch", "-C", path, "--git-dir=.git", "--work-tree=.",
     "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
     "-c", "credential.interactive=false",
   ];
-  const git = (args) => checkedOutput(exec, "/usr/bin/env", [
+  const gitResult = (args) => exec("/usr/bin/env", [
     ...GIT_ENV, ...gitArgs, ...args,
-  ], { timeout: GIT_TIMEOUT_MS });
+  ], { timeout: GIT_TIMEOUT_MS }).catch(() => null);
+  const git = async (args) => {
+    const result = await gitResult(args);
+    return result?.code === 0 ? result.stdout : null;
+  };
 
   const storage = (await git(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]))
     ?.replace(/\r?\n$/, "").split("\n");
@@ -156,12 +160,13 @@ async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
   const local = { ...EMPTY_COUNTS, dirty: dirtyFiles(records) };
   const head = records.find((line) => line.startsWith("# branch.oid "))?.slice("# branch.oid ".length);
   const branch = records.find((line) => line.startsWith("# branch.head "))?.slice("# branch.head ".length);
-  if (!/^[\da-f]{40}(?:[\da-f]{24})?$/.test(head ?? "") || !branch || branch === "(detached)") {
+  if (!COMMIT_ID.test(head ?? "") || !branch || branch === "(detached)") {
     return { ...local, detail: "No current branch with an origin upstream" };
   }
   const branchRef = `refs/heads/${branch}`;
-  const upstream = await git(["for-each-ref", "--count=1", "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)", "--", branchRef]);
-  const [ref, remote, upstreamRef] = (upstream ?? "").trimEnd().split("\0");
+  const upstream = await git(["for-each-ref", "--count=1",
+    "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", "--", branchRef]);
+  const [ref, remote, upstreamRef, trackingRef] = (upstream ?? "").trimEnd().split("\0");
   if (ref !== branchRef || remote !== "origin" || !upstreamRef?.startsWith("refs/heads/")) {
     return { ...local, detail: "No current branch with an origin upstream" };
   }
@@ -169,41 +174,62 @@ async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
     return { ...local, detail: "Complete commit history unavailable" };
   }
 
+  const compare = async (tip) => {
+    const counts = (await git(["rev-list", "--left-right", "--count", `${head}...${tip}`, "--"]))?.trim().match(/^(\d+)\s+(\d+)$/);
+    return counts ? { ahead: Number(counts[1]), behind: Number(counts[2]), dirty: local.dirty } : null;
+  };
+  const withTrackingAhead = async (detail, missingRemoteTip = null) => {
+    const tip = trackingRef
+      ? (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", trackingRef]))?.trim()
+      : null;
+    const counts = COMMIT_ID.test(tip ?? "") ? await compare(tip) : null;
+    const fallback = { ...local, ahead: counts?.ahead ?? null };
+    if (missingRemoteTip && missingRemoteTip !== tip) {
+      return { ...fallback, remoteChanged: true, detail: "Fetch needed to determine the pull count" };
+    }
+    return { ...fallback, detail };
+  };
+
   // Repository format is always set, so an empty or failed read never looks like an unset SSH command.
   const settings = await git(["config", "--null", "--get-regexp", "^core\\.(repositoryformatversion|sshcommand)$"]);
-  if (!settings) return { ...local, detail: "SSH settings unavailable" };
+  if (!settings) return withTrackingAhead("SSH settings unavailable");
   const sshCommand = settings.split("\0").filter((line) => /^core\.sshcommand(?:\n|$)/.test(line)).at(-1);
-  let source = "origin", fetchEnv = [];
+  let source = "origin", lookupEnv = [];
   if (sshCommand !== undefined) {
     const identityArgs = await sshIdentityArgs(exec, sshCommand.slice("core.sshcommand\n".length));
-    if (!identityArgs) return { ...local, detail: "Unsupported core.sshCommand" };
+    if (!identityArgs) return withTrackingAhead("Unsupported core.sshCommand");
     const transport = sshTransport(expectedOrigin, identityArgs);
     // Without a transport the origin must not use SSH, which would pick another identity.
-    fetchEnv = [`GIT_ALLOW_PROTOCOL=${transport ? "ext" : "file:git:http:https"}`];
+    lookupEnv = [`GIT_ALLOW_PROTOCOL=${transport ? "ext" : "file:git:http:https"}`];
     if (transport) {
       source = transport;
       // A configured URL rewrite must not replace the SSH program.
       const resolved = await git(["ls-remote", "--get-url", "--", transport]);
-      if (resolved?.replace(/\r?\n$/, "") !== transport) return { ...local, detail: "Origin URL rewrite unsupported" };
+      if (resolved?.replace(/\r?\n$/, "") !== transport) return withTrackingAhead("Origin URL rewrite unsupported");
     }
   }
 
-  // Use a private ref and override configured refmaps. Even an unusual origin
-  // refspec must not update local branches, tags, or the user's tracking refs.
-  const fetch = await checkedOutput(exec, "/usr/bin/env", [
-    ...GIT_ENV, ...fetchEnv, "python3", "-I", "-S", "-c", FETCH_WITH_DEADLINE,
-    String(FETCH_TIMEOUT_MS), ...gitArgs,
-    "fetch", "--porcelain", "--verbose", "--refmap=", "--no-tags", "--no-prune", "--no-prune-tags", "--no-recurse-submodules",
-    "--no-auto-maintenance", "--no-write-commit-graph", "--no-write-fetch-head",
-    "--upload-pack=git-upload-pack", "--", source, `+${upstreamRef}:${FETCHED_REF}`,
-  ], { timeout: FETCH_TIMEOUT_MS + FETCH_CLEANUP_GRACE_MS });
-  if (fetch === null) return { ...local, detail: "Origin fetch failed" };
-  // Compare the commit this fetch reported, as another Board or worktree can move the shared ref.
-  const fetched = fetch.split("\n").find((line) => line.endsWith(` ${FETCHED_REF}`))?.split(" ").at(-2);
-  if (!/^[\da-f]{40}(?:[\da-f]{24})?$/.test(fetched ?? "")) return { ...local, detail: "Upstream comparison unavailable" };
-  const counts = (await git(["rev-list", "--left-right", "--count", `${head}...${fetched}`, "--"]))?.trim().match(/^(\d+)\s+(\d+)$/);
-  if (!counts) return { ...local, detail: "Upstream comparison unavailable" };
-  return { ahead: Number(counts[1]), behind: Number(counts[2]), dirty: local.dirty };
+  const lookup = await checkedOutput(exec, "/usr/bin/env", [
+    ...GIT_ENV, ...lookupEnv, "python3", "-I", "-S", "-c", LOOKUP_WITH_DEADLINE,
+    String(LOOKUP_TIMEOUT_MS), ...gitArgs,
+    "ls-remote", "--refs", "--exit-code", "--upload-pack=git-upload-pack", "--", source, upstreamRef,
+  ], { timeout: LOOKUP_TIMEOUT_MS + LOOKUP_CLEANUP_GRACE_MS });
+  if (lookup === null) return withTrackingAhead("Origin lookup failed");
+
+  // ls-remote patterns may also match the tail of a different ref name.
+  const matches = lookup.trimEnd().split("\n").map((line) => line.split("\t"))
+    .filter((record) => record.length === 2 && record[1] === upstreamRef);
+  const remoteTip = matches.length === 1 ? matches[0][0] : "";
+  if (!COMMIT_ID.test(remoteTip) || remoteTip.length !== head.length || /^0+$/.test(remoteTip)) {
+    return withTrackingAhead("Origin upstream unavailable");
+  }
+  const known = await gitResult(["rev-parse", "--verify", "--quiet", "--end-of-options", `${remoteTip}^{commit}`]);
+  if (known?.code === 1 && !known.stderr) return withTrackingAhead("Upstream comparison unavailable", remoteTip);
+  if (known?.code === 0 && known.stdout.trim() === remoteTip) {
+    const counts = await compare(remoteTip);
+    if (counts) return counts;
+  }
+  return withTrackingAhead("Upstream comparison unavailable");
 }
 
 // data/projects.md owns project names. This file supplies each opted-in row's

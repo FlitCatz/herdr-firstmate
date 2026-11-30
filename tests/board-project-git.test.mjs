@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,15 @@ import { promisify } from "node:util";
 import { readProjectGit } from "../mods/fm-board/project-git.js";
 
 const runFile = promisify(execFile);
+
+async function gitBytes(path) {
+  const entries = await readdir(path, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  return Promise.all(entries.map((entry) => {
+    const child = join(path, entry.name);
+    return (entry.isDirectory() ? gitBytes(child) : readFile(child)).then((content) => [entry.name, content]);
+  }));
+}
 
 // Fictional repositories with one commit on main: a bare origin, a clone that pushes to it, and an empty Firstmate home.
 async function fixture(t) {
@@ -82,7 +91,7 @@ test("Projects reads only mapped checkouts and refreshes real upstream divergenc
   }
   assert.equal(clean.has("unmapped"), false);
   assert.equal(clean.has("unregistered"), false);
-  assert.equal(calls.filter(([, args]) => args.includes("fetch")).length, 1);
+  assert.equal(calls.filter(([, args]) => args.includes("ls-remote")).length, 1);
   assert.ok(calls.every(([, args, cwd]) => !args.includes(firstmateCopy) && cwd !== join(root, "unregistered")));
 
   await git("-C", working, "commit", "--allow-empty", "-m", "Only in working copy");
@@ -92,17 +101,21 @@ test("Projects reads only mapped checkouts and refreshes real upstream divergenc
   await git("-C", seed, "push");
   await git("-C", working, "mv", "old name", "new name");
   await writeFile(join(working, "untracked\nname"), "draft\n");
-  const refs = () => git("-C", working, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/remotes");
-  const beforeRefs = await refs();
-  const beforeIndex = await readFile(join(working, ".git", "index"));
-  const beforeHead = await readFile(join(working, ".git", "HEAD"));
+  const storage = join(working, ".git");
+  const beforeUnknown = await gitBytes(storage);
   const beforeRemote = await git("--git-dir", remote, "show-ref");
-  // A user-configured refspec must never redirect Board fetches to local branches.
-  await git("-C", working, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/untouched");
+  assert.deepEqual((await read()).get("woodland"), {
+    ahead: 1, behind: null, dirty: 2, remoteChanged: true, detail: "Fetch needed to determine the pull count",
+  });
+  assert.deepEqual(await gitBytes(storage), beforeUnknown);
+
+  // Make the tip locally known without moving its tracking ref.
+  const bundle = join(root, "woodland.bundle");
+  await git("-C", seed, "bundle", "create", bundle, "main");
+  await git("-C", working, "bundle", "unbundle", bundle);
+  const beforeKnown = await gitBytes(storage);
   assert.deepEqual(await meadow(), { ahead: 1, behind: 1, dirty: 2 });
-  assert.equal(await refs(), beforeRefs);
-  assert.deepEqual(await readFile(join(working, ".git", "index")), beforeIndex);
-  assert.deepEqual(await readFile(join(working, ".git", "HEAD")), beforeHead);
+  assert.deepEqual(await gitBytes(storage), beforeKnown);
   assert.equal(await readFile(join(working, "new name"), "utf8"), "original\n");
   assert.equal(await readFile(join(working, "untracked\nname"), "utf8"), "draft\n");
   assert.equal(await git("--git-dir", remote, "show-ref"), beforeRemote);
@@ -113,19 +126,20 @@ test("Projects reads only mapped checkouts and refreshes real upstream divergenc
   assert.deepEqual(await meadow(), { ahead: null, behind: null, dirty: 2 });
   await git("-C", working, "branch", "--set-upstream-to=origin/main");
   await rename(remote, join(root, "offline.git"));
+  const beforeFailure = await gitBytes(storage);
   const offline = (await read()).get("woodland");
-  assert.deepEqual(offline, { ahead: null, behind: null, dirty: 2, detail: "Origin fetch failed" });
+  assert.deepEqual(offline, { ahead: 0, behind: null, dirty: 2, detail: "Origin lookup failed" });
+  assert.deepEqual(await gitBytes(storage), beforeFailure);
 });
 
-test("Repeated stalled fetches close their transport connections and later checkouts still get counts", async (t) => {
-  const { root, env, git, remote, seed, exec, read } = await fixture(t);
+test("Repeated stalled lookups leave Git storage untouched and close their transport connections", async (t) => {
+  const { root, env, git, remote, exec, read } = await fixture(t);
   const healthy = join(root, "healthy");
   const stalled = join(root, "stalled");
   await git("clone", remote, healthy);
   await git("clone", remote, stalled);
   await writeFile(join(stalled, "draft"), "unfinished\n");
-  await git("-C", seed, "commit", "--allow-empty", "-m", "Only in origin");
-  await git("-C", seed, "push");
+  await git("-C", healthy, "commit", "--allow-empty", "-m", "Only in healthy checkout");
 
   const connections = [];
   const server = createServer((socket) => {
@@ -142,9 +156,11 @@ test("Repeated stalled fetches close their transport connections and later check
   const origin = `http://127.0.0.1:${server.address().port}/woodland.git`;
   await git("-C", stalled, "remote", "set-url", "origin", origin);
   const mapping = { stalled: { origin, path: stalled }, healthy: { origin: remote, path: healthy } };
+  const storage = join(stalled, ".git");
+  const before = await gitBytes(storage);
 
   const run = async (command, args, options) => {
-    if (!args.includes("fetch") || !args.includes(stalled)) return exec(command, args, options);
+    if (!args.includes("ls-remote") || !args.includes(stalled)) return exec(command, args, options);
     // Model Herdr killing the direct child and waiting for its output pipes to close.
     const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.resume();
@@ -165,8 +181,9 @@ test("Repeated stalled fetches close their transport connections and later check
   };
   for (let pass = 0; pass < 2; pass++) {
     const status = await read(mapping, run);
-    assert.deepEqual(status.get("stalled"), { ahead: null, behind: null, dirty: 1, detail: "Origin fetch failed" });
-    assert.deepEqual(status.get("healthy"), { ahead: 0, behind: 1, dirty: 0 });
+    assert.deepEqual(status.get("stalled"), { ahead: 0, behind: null, dirty: 1, detail: "Origin lookup failed" });
+    assert.deepEqual(status.get("healthy"), { ahead: 1, behind: 0, dirty: 0 });
+    assert.deepEqual(await gitBytes(storage), before);
   }
   assert.equal(connections.length, 2, "each pass reached the silent fictional origin");
   let timer;
@@ -181,7 +198,7 @@ test("Repeated stalled fetches close their transport connections and later check
     "no HTTP transport process from either fixture pass survives");
 });
 
-test("A working copy whose Git storage is inside Firstmate's projects is neither fetched nor given a Board ref", async (t) => {
+test("A working copy whose Git storage is inside Firstmate's projects is skipped before status or lookup", async (t) => {
   const { root, git, home, remote, exec, read } = await fixture(t);
   const storage = join(home, "projects", "woodland storage");
   const separate = join(root, "separate");
@@ -218,33 +235,29 @@ test("A working copy whose Git storage is inside Firstmate's projects is neither
     assert.deepEqual(result.get(name), { ...unavailable, detail: "Mapping points to a Firstmate clone" }, name);
   }
   assert.deepEqual(result.get("missing"), { ...unavailable, detail: "Git storage unavailable" });
-  assert.ok(gitCalls.every((args) => !args.includes("status") && !args.includes("fetch")));
-  for (const directory of [storage, join(firstmateCopy, ".git")]) {
-    assert.equal(await git("--git-dir", directory, "for-each-ref", "refs/fm-board"), "");
-  }
+  assert.ok(gitCalls.every((args) => !args.includes("status") && !args.includes("ls-remote")));
 
   const outside = join(root, "outside");
   await git("clone", remote, outside);
   const unresolved = await read({ outside: { origin: remote, path: outside } }, run, join(root, "no projects"));
   assert.deepEqual(unresolved.get("outside"), { ...unavailable, detail: "Firstmate projects folder unavailable" });
-  assert.equal(await git("-C", outside, "for-each-ref", "refs/fm-board"), "");
 });
 
-test("Replacing upstream branch names in either direction keeps counts and leaves one private ref", async (t) => {
+test("A lookup compares only the configured upstream, even if a different ref matches its suffix", async (t) => {
   const { root, git, remote, seed, read } = await fixture(t);
   const working = join(root, "working");
   await git("clone", remote, working);
   const mapping = { woodland: { origin: remote, path: working } };
-  let previous;
-  for (const name of ["release", "release/1.0", "release"]) {
-    if (previous) await git("-C", seed, "push", "origin", "--delete", previous);
-    await git("-C", seed, "push", "origin", `main:refs/heads/${name}`);
-    await git("-C", working, "fetch", "--prune");
-    await git("-C", working, "branch", `--set-upstream-to=origin/${name}`);
-    assert.deepEqual((await read(mapping)).get("woodland"), { ahead: 0, behind: 0, dirty: 0 }, name);
-    previous = name;
-  }
-  assert.equal(await git("-C", working, "for-each-ref", "--format=%(refname)", "refs/fm-board"), "refs/fm-board/upstream");
+  await git("-C", seed, "push", "origin", "main:refs/heads/release");
+  await git("-C", working, "update-ref", "refs/remotes/origin/release", "HEAD");
+  await git("-C", working, "branch", "--set-upstream-to=origin/release");
+  await git("-C", seed, "commit", "--allow-empty", "-m", "Different ref");
+  await git("-C", seed, "push", "origin", "main:refs/heads/suffix/refs/heads/release");
+  assert.deepEqual((await read(mapping)).get("woodland"), { ahead: 0, behind: 0, dirty: 0 });
+  await git("-C", seed, "push", "origin", "--delete", "release");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: 0, behind: null, dirty: 0, detail: "Origin upstream unavailable",
+  });
 });
 
 test("A staged rename counts once whatever the working copy's rename settings are", async (t) => {
@@ -269,26 +282,10 @@ test("A staged rename counts once whatever the working copy's rename settings ar
   }
 });
 
-test("A count uses the commit its own fetch read when another Board moves the private ref", async (t) => {
-  const { root, git, remote, seed, exec, read } = await fixture(t);
-  const working = join(root, "working");
-  await git("clone", remote, working);
-  await git("-C", seed, "commit", "--allow-empty", "-m", "Only in origin");
-  await git("-C", seed, "push");
-  const run = async (command, args, options) => {
-    const result = await exec(command, args, options);
-    if (args.includes("fetch")) await git("-C", working, "update-ref", "refs/fm-board/upstream", "HEAD");
-    return result;
-  };
-  assert.deepEqual((await read({ woodland: { origin: remote, path: working } }, run)).get("woodland"), { ahead: 0, behind: 1, dirty: 0 });
-});
-
 test("core.sshCommand reaches SSH only as accepted identity arguments", async (t) => {
-  const { root, env, git, remote, seed, exec, read } = await fixture(t);
+  const { root, env, git, remote, exec, read } = await fixture(t);
   const working = join(root, "working");
   await git("clone", remote, working);
-  await git("-C", seed, "commit", "--allow-empty", "-m", "Only in origin");
-  await git("-C", seed, "push");
   const origin = "git@code.example.invalid:woodland/it's here.git";
   const setOrigin = (url) => git("-C", working, "remote", "set-url", "origin", url);
   await setOrigin(origin);
@@ -297,13 +294,13 @@ test("core.sshCommand reaches SSH only as accepted identity arguments", async (t
   const ssh = join(root, "fake-ssh");
   await writeFile(ssh, `#!/bin/sh\nprintf '%s\\0' "$@" > '${log}'\nexec git upload-pack '${remote}'\n`, { mode: 0o755 });
   env.GIT_SSH_COMMAND = `touch ${join(root, "inherited")}; false`;
-  let fetches = 0;
+  let lookups = 0;
   const run = (command, args, options) => {
-    if (args.includes("fetch")) {
-      fetches++;
+    if (args.includes("ls-remote") && !args.includes("--get-url")) {
+      lookups++;
       const replaced = args.map((arg) => arg.replace("ext::/usr/bin/ssh ", `ext::${ssh} `)
         .replace("GIT_SSH_COMMAND=ssh ", `GIT_SSH_COMMAND=${ssh} `));
-      assert.notDeepEqual(replaced, args, "the fetch names the SSH program");
+      assert.notDeepEqual(replaced, args, "the lookup names the SSH program");
       return exec(command, replaced, options);
     }
     return exec(command, args, options);
@@ -311,7 +308,7 @@ test("core.sshCommand reaches SSH only as accepted identity arguments", async (t
   const check = async (url = origin) => (await read({ woodland: { origin: url, path: working } }, run)).get("woodland");
   const sshArgs = async () => (await readFile(log, "utf8")).split("\0").slice(0, -1);
   const noninteractive = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"];
-  const counted = { ahead: 0, behind: 1, dirty: 0 };
+  const counted = { ahead: 0, behind: 0, dirty: 0 };
 
   assert.deepEqual(await check(), counted);
   const unchanged = await sshArgs();
@@ -341,13 +338,13 @@ test("core.sshCommand reaches SSH only as accepted identity arguments", async (t
     "git@code.example.invalid", "git-upload-pack '~woodland/app.git'"]);
   env.HOME = root;
 
-  const withheld = { ahead: null, behind: null, dirty: 0 };
+  const withheld = { ahead: 0, behind: null, dirty: 0 };
   for (const scheme of ["git+ssh", "ssh+git"]) {
     const alias = `${scheme}://git@code.example.invalid/woodland/app.git`;
     await rm(log);
     await setOrigin(alias);
     await git("-C", working, "config", "core.sshCommand", "ssh -i /fictional/one");
-    assert.deepEqual(await check(alias), { ...withheld, detail: "Origin fetch failed" }, alias);
+    assert.deepEqual(await check(alias), { ...withheld, detail: "Origin lookup failed" }, alias);
     await assert.rejects(readFile(log), { code: "ENOENT" });
     await git("-C", working, "config", "--unset", "core.sshCommand");
     assert.deepEqual(await check(alias), counted, `${alias} without core.sshCommand`);
@@ -356,7 +353,7 @@ test("core.sshCommand reaches SSH only as accepted identity arguments", async (t
   await setOrigin(url);
 
   await rm(log);
-  fetches = 0;
+  lookups = 0;
   const marker = join(root, "evaluated");
   for (const value of [
     "", "ssh", "ssh -o IdentitiesOnly=yes", "ssh -i", "ssh -i relative", "ssh -i -v", "ssh -i ~other/key", "ssh -i /a -v",
@@ -370,6 +367,6 @@ test("core.sshCommand reaches SSH only as accepted identity arguments", async (t
   await git("-C", working, "config", "core.sshCommand", "ssh -i /fictional/one");
   await git("-C", working, "config", "url.ext::/fictional/other.insteadOf", "ext::/usr/bin/ssh");
   assert.deepEqual(await check(url), { ...withheld, detail: "Origin URL rewrite unsupported" });
-  assert.equal(fetches, 0);
+  assert.equal(lookups, 0);
   for (const path of [log, marker, join(root, "inherited")]) await assert.rejects(readFile(path), { code: "ENOENT" });
 });

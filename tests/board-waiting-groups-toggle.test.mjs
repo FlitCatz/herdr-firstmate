@@ -451,11 +451,6 @@ test("waiting-groups visibility persists across Board refreshes, fresh mounts (r
     assert.ok(safe.ids.includes("todo-later"));
     assert.ok(safe.ids.includes("hold-waiting"));
   }
-
-  // ui.hideWaitingGroups supports deterministic preview fixtures without touching storage.
-  const preview = await mountBoard({ store: memoryStore(), ui: { hideWaitingGroups: true } });
-  assert.equal(preview.view.hideWaitingGroups, true);
-  assert.equal(preview.text("kanban-waiting-badge"), "3 hidden");
 });
 
 test("waiting-groups toggle composes with Home filter, secondmates, Project tabs, and Projects visibility", async () => {

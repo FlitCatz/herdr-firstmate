@@ -1363,9 +1363,7 @@ export default class FmBoard extends View {
     this.open = new Set(ui.open ?? []); this.filter = ui.filter ?? null;
     this.hiddenProjects = this.loadHiddenProjects();
     this.kanbanProjectTab = this.loadKanbanProjectTab();
-    this.hideWaitingGroups = typeof ui.hideWaitingGroups === "boolean"
-      ? ui.hideWaitingGroups
-      : this.loadText(HIDE_WAITING_GROUPS_KEY) === "true";
+    this.hideWaitingGroups = this.loadText(HIDE_WAITING_GROUPS_KEY) === "true";
     /** @type {string | null} */
     this.kanbanHomeFilter = null;
     this.projectTabsScrolledTo = this.kanbanProjectTab ? null : "";
@@ -4118,11 +4116,11 @@ export default class FmBoard extends View {
       const other = cards.filter((c) => !isTodoLaterCard(c));
       const later = cards.filter(isTodoLaterCard);
       const out = [];
-      if (other.length) out.push({ id: "todo", elId: null, title: null, cards: other });
+      if (other.length) out.push({ id: "todo", title: null, cards: other });
       if (later.length) out.push({ id: "later", elId: "todo-later", title: "Later", cards: later });
       return out;
     }
-    return [{ id, elId: null, title: null, cards }];
+    return [{ id, title: null, cards }];
   }
 
   // Matching card ids in the order the active board view draws them.
@@ -4606,7 +4604,7 @@ export default class FmBoard extends View {
       if (!s.title) { list.children(this.items(s.cards, t)); continue; }
       // Each group is its own element, so a topic box drawn in two groups keeps a distinct id.
       // Extra room above every group after the first, so a heading belongs to the cards below it.
-      list.child(v_flex().id(s.elId ?? `hold-${s.id}`).gap(6).when(i > 0, (e) => e.mt(6))
+      list.child(v_flex().id(s.elId).gap(6).when(i > 0, (e) => e.mt(6))
         .child(this.holdHeading(s, t))
         .children(this.items(s.cards, t)));
     }

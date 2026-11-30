@@ -109,7 +109,7 @@ async function mountBoard({
   ui = {},
   terminals = [],
   exec = async () => ({ code: 1, stdout: "", stderr: "" }),
-  preview = true,
+  hung = [],
 } = {}) {
   const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
     .replace(/^import .*;$/gm, "").replace("export default class FmBoard", "class FmBoard");
@@ -117,11 +117,12 @@ async function mountBoard({
   const focused = [];
   const timers = [];
   const scrolled = [];
+  const drafts = [];
   const cx = {
     notify() {},
     stop_propagation() {},
     spawn(fn) { pending.push(fn(cx)); },
-    timer: { every() {}, after(ms, fn) { timers.push({ ms, fn }); } },
+    timer: { every() {}, after(ms, fn) { const timer = { ms, fn, cancelled: false, cancel() { timer.cancelled = true; } }; timers.push(timer); return timer; } },
     focus_handle() {
       const handle = { focus() { focused.push(handle); }, is_focused: () => focused.at(-1) === handle, release: () => true };
       return handle;
@@ -154,8 +155,7 @@ async function mountBoard({
     readProjectGit: async () => new Map(),
     props: () => ({
       home: HOME,
-      ...(preview ? { snapshot_file: snapshotFile } : {}),
-      ...(state.homeSnapshots ? { home_snapshots: state.homeSnapshots } : {}),
+      snapshot_file: snapshotFile,
       collapsed: [],
       ui,
     }),
@@ -182,7 +182,16 @@ async function mountBoard({
       }
       throw new Error(`no such file: ${file}`);
     },
-    exec,
+    // The Board's shell reads: a mate home's snapshot by its path, and whether the registry exists.
+    exec: async (cmd, args, opts) => {
+      if (args[2] === "registry-exists") return { code: state.secondmatesMd === null ? 1 : 0, stdout: "", stderr: "" };
+      if (args[2] !== "home-snapshot") return exec(cmd, args, opts);
+      const id = args[3].split("/").at(-1);
+      if (hung.includes(id)) return new Promise(() => {});
+      const snap = state.homeSnapshots?.[id];
+      if (!snap || snap.error) return { code: 1, stdout: "", stderr: snap?.error ?? `Home folder not found: ${args[3]}` };
+      return { code: 0, stdout: JSON.stringify(snap), stderr: "" };
+    },
     watchFolder: () => new Promise(() => {}),
     pickFolder: async () => null,
   };
@@ -191,8 +200,10 @@ async function mountBoard({
     scope,
   );
   const view = new ctx.FmBoard();
+  view.insertCardText = (text) => { drafts.push(text); };
   view.init({}, cx);
-  await Promise.all(preview ? pending : pending.slice(0, 1));
+  if (hung.length) for (let i = 0; i < 50; i++) await Promise.resolve();
+  else for (let i = 0; i < pending.length; i++) await pending[i];
   assert.equal(view.error, null);
   let tree = view.render(cx);
   let items = drawn(tree);
@@ -220,11 +231,11 @@ async function mountBoard({
     view.last = 0;
     const before = pending.length;
     view.refresh(cx);
-    await Promise.all(pending.slice(before));
+    for (let i = before; i < pending.length; i++) await pending[i];
     return redraw();
   };
   return {
-    ...ctx, view, store, cx, redraw, click, keyDown, reload, timers, scrolled,
+    ...ctx, view, store, cx, redraw, click, keyDown, reload, timers, scrolled, drafts,
     get items() { return items; },
     get ids() { return items.map((x) => x.id); },
     item: (id) => items.find((x) => x.id === id),
@@ -260,6 +271,22 @@ test("parseSecondmates extracts local, remote, and malformed routes from data/se
   assert.ok(parsed[3].registryError);
   assert.ok(parsed[4].registryError);
   assert.match(parsed[5].registryError, /duplicate/i);
+
+  // Firstmate tries the local form first, anchored to the end of the line, so remote fields or a
+  // home: in the summary never change where a home is read from.
+  const [prose, summaryHome] = b.parseSecondmates([
+    "- m1 - Docs on (host: a; root: b; home: c; scope: d) syntax (home: /fictional/m1; scope: s; projects: p; added 2026-11-26)",
+    "- m2 - Once at (home: /fictional/old) before (home: /fictional/m2; scope: s; projects: p; added 2026-11-26)",
+  ].join("\n"), HOME);
+  assert.deepEqual([prose.remote, prose.homePath, prose.registryError], [false, "/fictional/m1", null]);
+  assert.deepEqual([summaryHome.homePath, summaryHome.registryError], ["/fictional/m2", null]);
+
+  // Lines Firstmate rejects stay listed with a reason, and are never read as homes.
+  for (const line of [
+    "- loose - Not canonical (home: /fictional/loose)",
+    "- bad:id - Colon (home: /fictional/bad; scope: s; projects: p; added 2026-11-26)",
+    "- nosummary (home: /fictional/none; scope: s; projects: p; added 2026-11-26)",
+  ]) assert.match(b.parseSecondmates(line, HOME)[0].registryError, /malformed/i, line);
 });
 
 test("Kanban shows cards from Firstmate and registered secondmates in existing columns, each tagged with its home", async () => {
@@ -468,8 +495,8 @@ test("duplicate task IDs across homes stay distinct in Kanban, folding, search, 
   ], [makeTask("shared-id", "t2s", "orchard-atlas")]);
 
   const terminals = [
-    { address: "t1m", state: "live", status: "working", pid: 4001, labels: { "firstmate.task": "fm-shared-id", "firstmate.home": HOME } },
-    { address: "t2s", state: "live", status: "idle", pid: 4002, labels: { "firstmate.task": "fm-shared-id", "firstmate.home": mateHome } },
+    { address: "t1m", state: "live", status: "working", pid: 4001, labels: { "firstmate.task": "fm-shared-id", "firstmate.home": "firstmate-1a2b3c4d" } },
+    { address: "t2s", state: "live", status: "idle", pid: 4002, labels: { "firstmate.task": "fm-shared-id", "firstmate.home": "2ndmate-mate-dup-9f8e7d6c" } },
   ];
 
   const b = await mountBoard({
@@ -506,12 +533,13 @@ test("duplicate task IDs across homes stay distinct in Kanban, folding, search, 
   assert.match(b.text("group-deploy"), /Main deploy choice/);
   assert.match(b.text("group-mate:mate-dup:deploy"), /Mate deploy choice/);
 
-  // Dependency graph keeps chains isolated per home (2 separate 2-node chains, not merged into 1).
-  assert.equal(b.view.graph.components.length, 2, "each home's shared-id -> shared-child forms its own chain");
-  assert.ok(b.ids.includes("blocks-shared-id"));
-  assert.ok(b.ids.includes("blocks-mate:mate-dup:shared-id"));
+  // Chains stay the main home's own: the mate's chain is not added, and its card opens no Inspector.
+  assert.equal(b.view.graph.components.length, 1);
   assert.equal(b.text("blocks-shared-id"), "★ Blocks 1 →");
-  assert.equal(b.text("blocks-mate:mate-dup:shared-id"), "★ Blocks 1 →");
+  assert.ok(!b.ids.includes("blocks-mate:mate-dup:shared-id"));
+  assert.ok(b.item("waits-shared-child").click);
+  assert.match(b.text("waits-mate:mate-dup:shared-child"), /Mate shared login task/);
+  assert.equal(b.item("waits-mate:mate-dup:shared-child").click, null);
 
   // Search steps through both duplicate-ID cards distinctly.
   b.view.search.set_value("shared login task");
@@ -528,22 +556,16 @@ test("duplicate task IDs across homes stay distinct in Kanban, folding, search, 
   b.keyDown("root", "j");
   assert.equal(b.view.cursorId, "mate:mate-dup:shared-id");
 
-  // Dependency Inspector node click temporarily reveals a home-filtered card without changing home filter.
+  // Dependency Inspector node click temporarily reveals a home-filtered main card without changing the filter.
   b.view.homeMenuOpen = true;
   b.redraw();
-  b.click("kanban-home-option-firstmate");
-  assert.ok(!b.drawnCards().includes("mate:mate-dup:shared-id"));
+  b.click("kanban-home-option-mate:mate-dup");
+  assert.ok(!b.drawnCards().includes("shared-id"));
   b.click("dep-inspector-toggle");
-  const mateNodeId = "dep-node-mate:mate-dup:shared-id";
-  const chainTabs = b.ids.filter((id) => id.startsWith("dep-chain-chain-"));
-  for (const tabId of chainTabs) {
-    if (b.ids.includes(mateNodeId)) break;
-    b.click(tabId);
-  }
-  assert.ok(b.ids.includes(mateNodeId));
-  b.click(mateNodeId);
-  assert.ok(b.drawnCards().includes("mate:mate-dup:shared-id"), "Inspector click temporarily reveals card excluded by home filter");
-  assert.equal(b.view.kanbanHomeFilter, "firstmate", "home filter stays unchanged");
+  assert.ok(!b.ids.some((id) => id.startsWith("dep-node-mate:")));
+  b.click("dep-node-shared-id");
+  assert.ok(b.drawnCards().includes("shared-id"), "Inspector click temporarily reveals card excluded by home filter");
+  assert.equal(b.view.kanbanHomeFilter, "mate:mate-dup", "home filter stays unchanged");
 });
 
 test("unavailable registered homes stay visible in the home filter and explain the unavailability when selected", async () => {
@@ -630,6 +652,8 @@ test("live HOME_SNAPSHOT_SCRIPT reads real fictional mate homes read-only and re
     await writeFile(fakeSnapshotBin, `#!/bin/sh
 set -eu
 home="$FM_HOME"
+# Workers are labeled from the root of the home they belong to.
+if [ "\${FM_ROOT_OVERRIDE:-$(cd "$(dirname "$0")/.." && pwd)}" != "$home" ]; then echo "wrong root" >&2; exit 1; fi
 backlog="$home/data/backlog.md"
 if [ ! -f "$backlog" ]; then
   printf '{"schema":"fm-fleet-snapshot.v1","generated":"2026-11-30T08:00:00Z","fm_home":"%s","backlog":{"path":"%s","present":false,"records":[]},"tasks":[]}\n' "$home" "$backlog"
@@ -700,6 +724,7 @@ cat "$backlog"
     const view = new FmBoard();
     view.init({}, cx);
     await Promise.all(pending.slice(0, 2));
+    while (view.matesLoading) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(view.error, null);
     let items = drawn(view.render(cx));
     const text = (id) => items.find((x) => x.id === id)?.text;
@@ -729,7 +754,7 @@ cat "$backlog"
   }
 });
 
-test("Done cap across multiple homes keeps newest completion dates and ignores mismatched firstmate.home terminal labels", async () => {
+test("Done cap across multiple homes keeps newest completion dates and a terminal tagged for another home stays off a card", async () => {
   const mateHome = "/fictional/mates/mate-old";
   const mainRecords = [
     makeRecord({ id: "main-newest", title: "Main finished today", repo: "maple-workshop", state: "done", completion: { date: "2026-11-30", verb: "done" } }),
@@ -758,7 +783,7 @@ test("Done cap across multiple homes keeps newest completion dates and ignores m
     secondmatesMd: `- mate-old - Older mate (home: ${mateHome}; scope: old; projects: orchard-atlas; added 2026-11-01)`,
     homeSnapshots: { "mate-old": makeSnapshot(mateHome, mateRecords) },
     // Terminal t9z has the same task id but belongs to mateHome, not main HOME.
-    terminals: [{ address: "t9z", state: "live", status: "working", pid: 9001, labels: { "firstmate.task": "fm-dup-live", "firstmate.home": mateHome } }],
+    terminals: [{ address: "t9z", state: "live", status: "working", pid: 9001, labels: { "firstmate.task": "fm-dup-live", "firstmate.home": "2ndmate-mate-old-9f8e7d6c" } }],
   });
 
   // Main's 2026-11-30 Done card stays at the top of Done even when mate-old has 22 older Done cards.
@@ -768,28 +793,160 @@ test("Done cap across multiple homes keeps newest completion dates and ignores m
 
   // Reused terminal belonging to mateHome is not shown as live on main's dup-live card.
   assert.ok(!b.ids.includes("live-dup-live"), "mismatched firstmate.home terminal must not attach to another home's card");
+
+  // A worker that just finished has no completion date yet and counts as the newest.
+  const orphan = { ...mainTask, id: "just-finished", current_state: { ...mainTask.current_state, state: "done" } };
+  await b.reload({ nextSnapshot: makeSnapshot(HOME, mainRecords, [mainTask, orphan]) });
+  assert.deepEqual(b.item("list-done").childIds.slice(0, 2), ["card-just-finished", "card-main-newest"]);
 });
 
-test("scheduleWatchRefresh coalesces watch bursts inside MIN_GAP_MS into one trailing refresh", async () => {
+const mateLine = (id) => `- ${id} - Fictional mate (home: /fictional/mates/${id}; scope: s; projects: p; added 2026-11-26)`;
+
+function makeTask(id, overrides = {}) {
+  return {
+    id, kind: "ship", project: `${HOME}/projects/maple-workshop`, backend: "hc",
+    paths: { worktree: { path: "", present: false } },
+    current_state: { state: "working", detail: "working" },
+    endpoint: { target: "default:t1x" },
+    pr: { url: null },
+    hints: { pending_decision: false, blocked_event: false, open_decisions: [], last_event_text: "working: running" },
+    ...overrides,
+  };
+}
+
+const captainHold = (id, title, hold) => makeRecord({
+  id, title, repo: "maple-workshop", state: "queued", hold_kind: "captain", hold_bucket: "live", hold_reason: hold,
+});
+
+test("mate cards draft nothing in the main Firstmate input, while main cards keep their actions", async () => {
+  const opened = { open_decisions: [{ key: "k1", verb: "needs-decision", summary: "Pick one | A: Yes | B: No" }] };
+  const records = () => [
+    captainHold("hold", "Own hold", "Pick a color | A: Blue | B: Green | Recommended: A"),
+    captainHold("topic", "Topic hold", "[topic=deploy]"),
+    makeRecord({ id: "run", title: "Running work", repo: "maple-workshop", state: "in_flight" }),
+  ];
+  const tasks = () => [makeTask("run", { hints: { ...makeTask("run").hints, ...opened } })];
   const b = await mountBoard({
-    snapshot: makeSnapshot(HOME, [
-      makeRecord({ id: "main-1", title: "Main task", repo: "maple-workshop", state: "queued" }),
-    ]),
+    snapshot: makeSnapshot(HOME, records(), tasks()),
+    secondmatesMd: mateLine("mate-a"),
+    homeSnapshots: { "mate-a": makeSnapshot("/fictional/mates/mate-a", records(), tasks()) },
   });
+  const actions = (prefix) => [
+    `ask-card-card:${prefix}hold`, `ask-card-card:${prefix}run`, `ask-card-group:${prefix}deploy`,
+    `opt-card:${prefix}hold-B`, `open-${prefix}run-0`, `opt-open-${prefix}run-0-A`,
+  ];
+  for (const id of actions("")) b.click(id);
+  assert.equal(b.drafts.length, 6);
+  assert.ok(b.drafts.includes("[Board answer] hold: B (Green)"));
+  assert.ok(b.text("opt-card:mate:mate-a:hold-B"), "a mate card still shows its options");
+  for (const id of actions("mate:mate-a:")) assert.ok(!b.item(id)?.click, `${id} must not act`);
 
-  // Simulate a recent refresh so watch events arrive inside MIN_GAP_MS.
-  b.view.last = Date.now();
-  const timersBefore = b.timers.length;
-  b.view.scheduleWatchRefresh(b.cx);
-  b.view.scheduleWatchRefresh(b.cx);
-  assert.equal(b.timers.length, timersBefore + 1, "burst of watch events schedules only one trailing timer");
+  b.click("card-mate:mate-a:hold");
+  b.keyDown("root", "/", {}, "?");
+  assert.equal(b.drafts.length, 6, "the ? key leaves a mate card alone");
+  b.click("card-hold");
+  b.keyDown("root", "/", {}, "?");
+  assert.equal(b.drafts.length, 7);
 
-  // Once MIN_GAP_MS has elapsed and the trailing timer fires, refresh runs.
-  let refreshCount = 0;
-  const origRefresh = b.view.refresh.bind(b.view);
-  b.view.refresh = (...args) => { refreshCount += 1; return origRefresh(...args); };
-  b.view.last = Date.now() - 10_000;
-  b.timers.at(-1).fn(b.cx);
-  assert.equal(refreshCount, 1);
-  assert.equal(b.view.pendingWatchRefresh, null);
+  // Focus steps through main's calls only.
+  b.keyDown("root", "f");
+  assert.equal(b.view.focusId, "hold");
+  b.click("card-mate:mate-a:hold");
+  assert.deepEqual(Array.from(b.view.captainCards(), (c) => c.key), ["hold", "topic"]);
+
+  // A topic with no question is headed by the topic, never by the Board's own key.
+  b.keyDown("root", "f");
+  assert.match(b.text("fold-group:mate:mate-a:deploy"), /deploy/);
+  assert.doesNotMatch(b.text("fold-group:mate:mate-a:deploy"), /mate:/);
+});
+
+test("folded Kanban cards keep their home tag", async () => {
+  const b = await mountBoard({
+    snapshot: makeSnapshot(HOME, [makeRecord({ id: "same", title: "Same title" })]),
+    secondmatesMd: mateLine("mate-a"),
+    homeSnapshots: { "mate-a": makeSnapshot("/fictional/mates/mate-a", [makeRecord({ id: "same", title: "Same title" })]) },
+  });
+  b.click("fold-card:same");
+  b.click("fold-card:mate:mate-a:same");
+  assert.ok(!b.ids.includes("state-same") && !b.ids.includes("state-mate:mate-a:same"));
+  assert.equal(b.text("home-tag-same"), "Firstmate");
+  assert.equal(b.text("home-tag-mate:mate-a:same"), "mate-a");
+});
+
+test("a registered mate leaves Today, NEXT MOVE, Projects, Files sources, Chains and saved colors as they were", async () => {
+  const mainSnap = () => makeSnapshot(HOME, [captainHold("main-hold", "Main hold", "Choose | A: One | B: Two")]);
+  const mateSnap = makeSnapshot("/fictional/mates/mate-a", [
+    captainHold("mate-hold", "Mate hold", "Choose | A: One | B: Two"),
+    makeRecord({ id: "mate-run", title: "Mate run", repo: "maple-works", state: "in_flight" }),
+    makeRecord({ id: "mate-wait", title: "Mate wait", repo: "maple-works", unresolved_blocker_ids: ["mate-run"] }),
+  ], [makeTask("mate-run", {
+    paths: { worktree: { path: "/fictional/wt", present: true } },
+    hints: { ...makeTask("x").hints, open_decisions: [{ key: "k", verb: "needs-decision", summary: "Mate asks" }] },
+  })]);
+  const look = (b) => {
+    b.view.independentOpen = true;
+    const kanban = b.redraw();
+    const seen = kanban.filter((x) => /^(today-|next-move|project-maple)/.test(x.id)).map((x) => [x.id, x.text]);
+    const sources = JSON.stringify(b.view.viewSources("maple-workshop"));
+    const tag = b.view.tags.get("maple-workshop");
+    b.view.setViewMode("chains", b.cx);
+    const chains = b.redraw().filter((x) => /^(card-|chain|cnode|independent|home-tag)/.test(x.id)).map((x) => x.id);
+    return { seen, sources, tag, chains, colors: b.store.getItem("autoProjectColors") };
+  };
+  const ui = { bottomTab: "projects" };
+  const alone = look(await mountBoard({ snapshot: mainSnap(), ui }));
+  const withMate = await mountBoard({ snapshot: mainSnap(), ui, secondmatesMd: mateLine("mate-a"), homeSnapshots: { "mate-a": mateSnap } });
+  assert.ok(withMate.ids.includes("card-mate:mate-a:mate-run"), "Kanban shows the mate's cards");
+  assert.ok(alone.seen.length >= 5);
+  assert.deepEqual(look(withMate), alone);
+});
+
+test("a hung or broken mate leaves the main home and other mates drawn and becomes Unavailable", async () => {
+  const one = (id) => makeSnapshot(`/fictional/mates/${id}`, [makeRecord({ id: `${id}-task`, title: id })]);
+  const unobserved = makeTask("odd", { current_state: { state: "unknown" } });
+  const b = await mountBoard({
+    snapshot: makeSnapshot(HOME, [makeRecord({ id: "main-task", title: "Main" })]),
+    secondmatesMd: ["slow", "good", "odd"].map(mateLine).join("\n"),
+    homeSnapshots: { good: one("good"), odd: makeSnapshot("/fictional/mates/odd", [], [unobserved]) },
+    exec: async (cmd) => (cmd === "hc" ? { code: 0, stdout: "not json", stderr: "" } : { code: 0, stdout: "{}", stderr: "" }),
+    hung: ["slow"],
+    ui: { homeMenu: true },
+  });
+  assert.equal(b.view.loading, false, "the main refresh ended without the hung mate");
+  assert.deepEqual(b.drawnCards().sort(), ["main-task", "mate:good:good-task"]);
+  assert.equal(b.text("kanban-home-state-mate:odd"), "Unavailable");
+  for (const timer of b.timers.filter((x) => !x.cancelled && x.ms === 15000)) timer.fn(b.cx);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  b.redraw();
+  assert.equal(b.text("kanban-home-state-mate:slow"), "Unavailable");
+  assert.equal(b.view.error, null);
+  assert.equal(b.view.matesLoading, false, "later refreshes can read mates again");
+  assert.deepEqual(b.drawnCards().sort(), ["main-task", "mate:good:good-task"]);
+});
+
+test("a registry that cannot be read keeps the known homes, cards, and saved filter; a missing one clears them", async () => {
+  const opts = {
+    snapshot: makeSnapshot(HOME, [makeRecord({ id: "main-task", title: "Main" })]),
+    homeSnapshots: { ops: makeSnapshot("/fictional/mates/ops", [makeRecord({ id: "ops-task", title: "Ops" })]) },
+  };
+  const store = memoryStore({ kanbanHomeFilter: "mate:ops" });
+  const b = await mountBoard({ ...opts, secondmatesMd: mateLine("ops"), store });
+  await b.reload({ nextSecondmatesMd: new Error("I/O error") });
+  assert.deepEqual(b.drawnCards(), ["mate:ops:ops-task"]);
+  assert.equal(store.getItem("kanbanHomeFilter"), "mate:ops");
+  b.view.homeMenuOpen = true;
+  b.redraw();
+  assert.match(b.text("kanban-home-registry-error"), /I\/O error/);
+  await b.reload({ nextSecondmatesMd: mateLine("ops") });
+  assert.ok(!b.ids.includes("kanban-home-registry-error"));
+
+  // A Board that starts while the registry is unreadable keeps the remembered home and explains it.
+  const started = await mountBoard({ ...opts, secondmatesMd: new Error("I/O error"), store });
+  assert.equal(store.getItem("kanbanHomeFilter"), "mate:ops");
+  assert.match(started.text("kanban-home-toggle"), /ops/);
+  assert.match(started.text("kanban-home-unavailable-reason"), /I\/O error/);
+
+  await b.reload({ nextSecondmatesMd: null });
+  assert.deepEqual(b.drawnCards(), ["main-task"]);
+  assert.equal(store.getItem("kanbanHomeFilter"), "");
 });

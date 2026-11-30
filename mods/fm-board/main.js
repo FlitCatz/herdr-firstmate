@@ -73,6 +73,7 @@ const INDEPENDENT_OPEN_KEY = "independentOpen";
 const VIEWER_WIDTH_KEY = "viewerWidth";
 const HIDDEN_PROJECTS_KEY = "hiddenProjects";
 const KANBAN_PROJECT_TAB_KEY = "kanbanProjectTab";
+const HIDE_WAITING_GROUPS_KEY = "hideWaitingGroups";
 const MAIN_HOME_KEY = "firstmate";
 const MAIN_HOME_LABEL = "Firstmate";
 const BOARD_MIN_PX = 280;
@@ -170,6 +171,16 @@ function holdGroupOf(record) {
   if (bucket === "dated" || bucket === "aged") return "deferred";
   if (bucket === "blocked" || record?.hold_kind === "external") return "waiting";
   return "now";
+}
+// Future-held Todo items ("Later") and Held items waiting on other work ("Waiting on other work").
+function isTodoLaterCard(c) {
+  return c?.column === "todo" && c.holdKind === "future";
+}
+function isHeldWaitingCard(c) {
+  return c?.column === "held" && c.holdGroup === "waiting";
+}
+function isWaitingGroupCard(c) {
+  return isTodoLaterCard(c) || isHeldWaitingCard(c);
 }
 const home = () => typeof props()?.home === "string" ? props().home.trim().replace(/(.)\/+$/, "$1") : "";
 // Fixed to Korea time, which has no daylight saving.
@@ -1272,8 +1283,9 @@ function cardsFrom(snapshot, mate = null) {
     decision,
     openDecisions,
     inFlight: record?.state === "in_flight",
-    // Which HOLD_GROUPS entry a Held card is drawn under, and the date a deferred one waits for.
+    // Which HOLD_GROUPS entry a Held card is drawn under, its hold_kind, and the date a deferred one waits for.
     holdGroup: holdGroupOf(record),
+    holdKind: record?.hold_kind ?? null,
     holdUntil: typeof record?.hold_until === "string" ? record.hold_until : null,
     // When the hold was set (a UTC time or a date), else when the item was filed; for wait ages.
     heldSince: record?.hold_set ?? record?.since ?? null,
@@ -1351,6 +1363,9 @@ export default class FmBoard extends View {
     this.open = new Set(ui.open ?? []); this.filter = ui.filter ?? null;
     this.hiddenProjects = this.loadHiddenProjects();
     this.kanbanProjectTab = this.loadKanbanProjectTab();
+    this.hideWaitingGroups = typeof ui.hideWaitingGroups === "boolean"
+      ? ui.hideWaitingGroups
+      : this.loadText(HIDE_WAITING_GROUPS_KEY) === "true";
     /** @type {string | null} */
     this.kanbanHomeFilter = null;
     this.projectTabsScrolledTo = this.kanbanProjectTab ? null : "";
@@ -1579,6 +1594,27 @@ export default class FmBoard extends View {
   isKanbanProjectVisible(c) {
     if (this.kanbanProjectTab) return c?.project === this.kanbanProjectTab;
     return !c?.project || !this.hiddenProjects.has(c.project);
+  }
+
+  isWaitingGroupVisible(c) {
+    return !this.hideWaitingGroups || !isWaitingGroupCard(c);
+  }
+
+  isKanbanCardVisible(c) {
+    return this.isKanbanHomeVisible(c) && this.isKanbanProjectVisible(c) && this.isWaitingGroupVisible(c);
+  }
+
+  // Combined count of Todo's Later and Held's Waiting on other work cards in the active Home + Project scope.
+  waitingGroupsCount() {
+    return this.kanbanCards().filter((c) => isWaitingGroupCard(c)
+      && this.isKanbanHomeVisible(c) && this.isKanbanProjectVisible(c)).length;
+  }
+
+  /** @param {import("gpui-kit").Context} cx */
+  toggleWaitingGroups(cx) {
+    this.hideWaitingGroups = !this.hideWaitingGroups;
+    try { localStorage.setItem(HIDE_WAITING_GROUPS_KEY, String(this.hideWaitingGroups)); } catch {}
+    cx.notify();
   }
 
   saveHiddenProjects() {
@@ -3224,7 +3260,7 @@ export default class FmBoard extends View {
     this.selectedCardId = id;
     this.inspectorOpen = true;
     const card = (this.cards ?? []).find((c) => c.key === id);
-    if (card && (!this.isKanbanHomeVisible(card) || !this.isKanbanProjectVisible(card))) { this.revealCard(id, cx); return; }
+    if (card && !this.isKanbanCardVisible(card)) { this.revealCard(id, cx); return; }
     this.keys.focus();
     if (card) this.showCard(card, cx);
     cx.notify();
@@ -3250,9 +3286,18 @@ export default class FmBoard extends View {
     }
     const handle = this.colScrolls.get(card.column);
     const secs = this.sections(card.column);
-    const idx = secs.length === 1 && !secs[0].title
-      ? this.entries(secs[0].cards).findIndex((x) => (x.topic ? x.cards : [x.card]).some((m) => m.key === key))
-      : secs.findIndex((s) => s.cards.some((m) => m.key === key));
+    let idx = -1, pos = 0;
+    for (const s of secs) {
+      if (!s.title) {
+        const items = this.entries(s.cards);
+        const hit = items.findIndex((x) => (x.topic ? x.cards : [x.card]).some((m) => m.key === key));
+        if (hit >= 0) { idx = pos + hit; break; }
+        pos += items.length;
+      } else {
+        if (s.cards.some((m) => m.key === key)) { idx = pos; break; }
+        pos += 1;
+      }
+    }
     if (handle && idx >= 0) handle.scroll_to_item(idx);
   }
 
@@ -4061,11 +4106,23 @@ export default class FmBoard extends View {
   }
 
   // A column's cards in drawing order, split into its labelled groups: the Held column has
-  // HOLD_GROUPS (only those holding a card), every other column one unlabelled group.
+  // HOLD_GROUPS (only those holding a card), the Todo column puts future-held items under
+  // "Later" below any other Todo items, and every other column has one unlabelled group.
   sections(id) {
     const cards = this.cardsIn(id);
-    if (id !== "held") return [{ id, title: null, cards }];
-    return HOLD_GROUPS.map((g) => ({ ...g, cards: cards.filter((c) => c.holdGroup === g.id) })).filter((s) => s.cards.length);
+    if (id === "held") {
+      return HOLD_GROUPS.map((g) => ({ ...g, elId: `hold-${g.id}`, cards: cards.filter((c) => c.holdGroup === g.id) }))
+        .filter((s) => s.cards.length);
+    }
+    if (id === "todo") {
+      const other = cards.filter((c) => !isTodoLaterCard(c));
+      const later = cards.filter(isTodoLaterCard);
+      const out = [];
+      if (other.length) out.push({ id: "todo", elId: null, title: null, cards: other });
+      if (later.length) out.push({ id: "later", elId: "todo-later", title: "Later", cards: later });
+      return out;
+    }
+    return [{ id, elId: null, title: null, cards }];
   }
 
   // Matching card ids in the order the active board view draws them.
@@ -4106,6 +4163,33 @@ export default class FmBoard extends View {
     this.query = ""; this.matchAt = 0;
     if (this.search.value()) this.search.set_value("");
     cx.notify();
+  }
+
+  // Single Kanban toggle showing or hiding both Todo's Later group and Held's Waiting on other work group.
+  waitingGroupsControl(t) {
+    const hidden = this.hideWaitingGroups;
+    const hiddenCount = hidden ? this.waitingGroupsCount() : 0;
+    return h_flex().id("kanban-waiting-toggle").flex_none().gap(5).items_center()
+      .px(7).py(3.5).rounded(5).cursor_pointer()
+      .role("button")
+      .accessibility_label(hidden
+        ? `Show Later and Waiting on other work (${hiddenCount} hidden)`
+        : "Hide Later and Waiting on other work")
+      .border(1).border_color(hidden ? t.muted : t.border)
+      .bg(hidden ? t.selected : t.raised)
+      .text_size(this.fs(11)).font_semibold().text_color(hidden ? t.foreground : t.muted)
+      .hover((s) => s.opacity(0.85))
+      .tooltip(hidden
+        ? `Show Later and Waiting on other work (${hiddenCount} hidden)`
+        : "Hide Later and Waiting on other work")
+      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleWaitingGroups(cx); })
+      .child(div().child("Later & waiting"))
+      .when(hidden, (el) => el.child(
+        div().id("kanban-waiting-badge").flex_none().px(4).rounded(3).bg(t.background)
+          .border(1).border_color(t.border)
+          .font_family(DATA_FONT).text_size(this.fs(10)).text_color(t.foreground)
+          .child(`${hiddenCount} hidden`),
+      ));
   }
 
   // Compact Kanban toolbar control to mark projects Visible or Invisible by repository tag.
@@ -4391,7 +4475,8 @@ export default class FmBoard extends View {
   }
 
   // The top of the task board: the Kanban | Chains view toggle, search field, find icon,
-  // match count, and (in Kanban) the Projects visibility control, Dependency Inspector, and Focus toggles.
+  // match count, and (in Kanban) the Later & waiting toggle, Projects visibility control,
+  // Dependency Inspector, and Focus toggles.
   searchRow(t, matches) {
     const count = !this.query ? null : matches.length ? `${this.matchAt % matches.length + 1}/${matches.length}` : "No matches";
     const chainCount = this.graph?.components?.length ?? 0;
@@ -4422,7 +4507,8 @@ export default class FmBoard extends View {
       .when(count !== null, (el) =>
         el.child(div().flex_none().text_size(this.fs(11)).text_color(matches.length ? t.muted : t.blocked).child(count)))
       .when(this.viewMode === "kanban", (el) =>
-        el.child(this.projectFilterControl(t))
+        el.child(this.waitingGroupsControl(t))
+          .child(this.projectFilterControl(t))
           .child(div().id("dep-inspector-toggle").flex_none().px(7).py(3.5).rounded(5).cursor_pointer()
             .border(1).border_color(this.inspectorOpen ? t.accent : t.border)
             .bg(this.inspectorOpen ? t.selected : t.raised)
@@ -4465,7 +4551,7 @@ export default class FmBoard extends View {
   cardsIn(id) {
     const q = this.query.toLowerCase();
     const all = this.kanbanCards().filter((c) => c.column === id
-      && ((this.isKanbanHomeVisible(c) && this.isKanbanProjectVisible(c)) || this.pointedId === c.key)
+      && (this.isKanbanCardVisible(c) || this.pointedId === c.key)
       && (!q || searchText(c).includes(q)));
     // Highest priority first; equal or unset priorities keep backlog order (sort is stable).
     const rank = (c) => c.priority ?? Infinity;
@@ -4478,8 +4564,9 @@ export default class FmBoard extends View {
     return id === "done" ? all.slice(-DONE_LIMIT).reverse() : all.sort((a, b) => rank(a) - rank(b));
   }
 
-  // A Held group's heading: ruled like the column header, so the groups stand apart from the cards
-  // between them, but quieter than that header: a hairline, smaller muted text.
+  // A column sub-group's heading (Todo's Later and Held's groups): ruled like the column header,
+  // so the groups stand apart from the cards between them, but quieter than that header: a hairline,
+  // smaller muted text.
   holdHeading(s, t) {
     return this.ledgerHead(h_flex().gap(6).items_center(), t)
       .child(div().min_w(0).truncate().text_size(this.fs(10.5)).font_semibold().text_color(t.muted).child(s.title))
@@ -4519,7 +4606,7 @@ export default class FmBoard extends View {
       if (!s.title) { list.children(this.items(s.cards, t)); continue; }
       // Each group is its own element, so a topic box drawn in two groups keeps a distinct id.
       // Extra room above every group after the first, so a heading belongs to the cards below it.
-      list.child(v_flex().id(`hold-${s.id}`).gap(6).when(i > 0, (e) => e.mt(6))
+      list.child(v_flex().id(s.elId ?? `hold-${s.id}`).gap(6).when(i > 0, (e) => e.mt(6))
         .child(this.holdHeading(s, t))
         .children(this.items(s.cards, t)));
     }

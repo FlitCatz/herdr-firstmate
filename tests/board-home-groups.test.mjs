@@ -363,13 +363,13 @@ test("compact home filter sits next to project tabs, composes with project tabs 
   assert.ok(b.ids.indexOf("kanban-project-tabs") < b.ids.indexOf("board"));
   assert.match(b.text("kanban-home-toggle"), /Home.*All/);
 
-  // Home menu lists All, Firstmate, and mate-one with counts.
+  // Home menu lists All, Firstmate, and mate-one.
   assert.ok(!b.ids.includes("kanban-home-menu"));
   b.click("kanban-home-toggle");
   assert.ok(b.ids.includes("kanban-home-menu"));
-  assert.match(b.text("kanban-home-option-all"), /All.*4/);
-  assert.match(b.text("kanban-home-option-firstmate"), /Firstmate.*2/);
-  assert.match(b.text("kanban-home-option-mate:mate-one"), /mate-one.*2/);
+  assert.equal(b.text("kanban-home-option-all"), "✓ All");
+  assert.equal(b.text("kanban-home-option-firstmate"), "Firstmate");
+  assert.equal(b.text("kanban-home-option-mate:mate-one"), "mate-one");
 
   // Project tabs initially show combined counts across both homes.
   assert.equal(b.text("kanban-project-tab-all"), "All 4");
@@ -412,7 +412,7 @@ test("compact home filter sits next to project tabs, composes with project tabs 
   await b.reload({ nextSecondmatesMd: bothMatesMd, nextHomeSnapshots: { "mate-one": mate1Snap, "mate-two": mate2Snap } });
   b.click("kanban-home-toggle");
   assert.ok(b.ids.includes("kanban-home-option-mate:mate-two"), "newly registered secondmate appears in home filter on reload");
-  assert.match(b.text("kanban-home-option-mate:mate-two"), /mate-two.*1/);
+  assert.equal(b.text("kanban-home-option-mate:mate-two"), "mate-two");
   b.click("kanban-home-option-mate:mate-two");
   assert.deepEqual(b.drawnCards(), ["mate:mate-two:m2-orchard"]);
   assert.equal(b.text("home-tag-mate:mate-two:m2-orchard"), "mate-two");
@@ -624,7 +624,7 @@ test("unavailable registered homes stay visible in the home filter and explain t
   assert.deepEqual(b.drawnCards().sort(), ["main-ok", "mate:good-mate:good-task"]);
 
   // Every unavailable registered home stays visible in the home filter menu with an Unavailable pill.
-  assert.ok(b.ids.includes("kanban-home-warning-dot"));
+  assert.ok(!b.ids.includes("kanban-home-warning-dot"), "nothing unavailable is selected");
   assert.equal(b.text("kanban-home-state-mate:missing-mate"), "Unavailable");
   assert.equal(b.text("kanban-home-state-mate:remote-mate"), "Unavailable");
   assert.equal(b.text("kanban-home-state-mate:nohome-mate"), "Unavailable");
@@ -633,6 +633,7 @@ test("unavailable registered homes stay visible in the home filter and explain t
   b.click("kanban-home-option-mate:missing-mate");
   assert.deepEqual(b.drawnCards(), []);
   assert.ok(b.ids.includes("kanban-home-unavailable"));
+  assert.ok(b.ids.includes("kanban-home-warning-dot"));
   assert.match(b.text("kanban-home-unavailable"), /missing-mate home files are unavailable/);
   assert.match(b.text("kanban-home-unavailable-reason"), /Home folder not found: \/fictional\/mates\/missing-mate/);
 

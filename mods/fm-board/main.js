@@ -1522,23 +1522,6 @@ export default class FmBoard extends View {
     return (c.mate?.key ?? MAIN_HOME_KEY) === this.kanbanHomeFilter;
   }
 
-  // Kanban card counts per home (matching the Done cap per home and overall for All).
-  kanbanHomeCardCounts() {
-    const columns = new Set(COLUMNS.map((col) => col.id));
-    const shownCount = (cards) => cards.filter((c) => c.column !== "done").length
-      + Math.min(cards.filter((c) => c.column === "done").length, DONE_LIMIT);
-    const base = this.kanbanCards().filter((c) => columns.has(c.column));
-    const byHome = new Map();
-    for (const c of base) {
-      const k = c.mate?.key ?? MAIN_HOME_KEY;
-      if (!byHome.has(k)) byHome.set(k, []);
-      byHome.get(k).push(c);
-    }
-    const counts = new Map();
-    for (const [k, list] of byHome) counts.set(k, shownCount(list));
-    return { allCount: shownCount(base), counts };
-  }
-
   /** @param {string | null} name @param {import("gpui-kit").Context} cx */
   selectKanbanProjectTab(name, cx) {
     const next = name ? (projectOf(name) || null) : null;
@@ -4221,8 +4204,6 @@ export default class FmBoard extends View {
   // registered secondmate without adding nested sections or a second tab strip.
   homeFilterControl(t) {
     const selected = this.selectedHomeRecord();
-    const unavailableHomes = this.homes().filter((h) => !h.available);
-    const hasWarning = unavailableHomes.length > 0 || Boolean(this.secondmatesRegistryError);
     const selectedUnavailable = Boolean(selected && !selected.available);
     const open = this.homeMenuOpen;
     const filtered = Boolean(selected);
@@ -4232,9 +4213,7 @@ export default class FmBoard extends View {
       ? `${selected.label} · Unavailable: ${selected.unavailableReason}`
       : selected
         ? `Showing Kanban cards from ${selected.label} · Click to switch home`
-        : hasWarning
-          ? `Showing all homes (${unavailableHomes.length} unavailable) · Click to filter by home`
-          : "Filter Kanban cards by Firstmate or registered secondmate";
+        : "Filter Kanban cards by Firstmate or registered secondmate";
     const trigger = h_flex().id("kanban-home-toggle").flex_none().max_w(180).gap(5).items_center()
       .px(7).py(2.5).mb(3).rounded(4).cursor_pointer()
       .role("button").accessibility_label("Home filter")
@@ -4243,7 +4222,7 @@ export default class FmBoard extends View {
       .text_size(this.fs(11)).hover((s) => s.opacity(0.85))
       .tooltip(tip)
       .child(div().flex_none().text_color(t.dim).child("Home"))
-      .when(selectedUnavailable || (!filtered && hasWarning), (el) => el.child(
+      .when(selectedUnavailable, (el) => el.child(
         div().id("kanban-home-warning-dot").flex_none().w(5).h(5).rounded(2.5).bg(t.blocked),
       ))
       .when(Boolean(selected && !selected.isMain && selected.available), (el) => el.child(
@@ -4267,9 +4246,6 @@ export default class FmBoard extends View {
   }
 
   homeFilterMenu(t) {
-    const homes = this.homes();
-    const { allCount, counts } = this.kanbanHomeCardCounts();
-    const unavailableCount = homes.filter((h) => !h.available).length;
     const stop = (_e, cx) => cx.stop_propagation();
     const optionRow = (id, selected, leadingDot, label, rightEl, tooltip, onClick) =>
       h_flex().id(id).gap(8).px(6).py(5).rounded(6).items_center().cursor_pointer()
@@ -4285,22 +4261,19 @@ export default class FmBoard extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(this.fs(11.5))
           .when(selected, (el) => el.font_semibold())
           .text_color(selected ? t.foreground : t.muted).child(label))
-        .child(rightEl);
-    const countEl = (n, selected) => div().flex_none().font_family(DATA_FONT).text_size(this.fs(10.5))
-      .text_color(selected ? t.foreground : t.dim).child(String(n));
+        .when(Boolean(rightEl), (el) => el.child(rightEl));
     const list = v_flex().id("kanban-home-list").gap(2).max_h(280).min_h(0).flex_shrink(1).overflow_y_scroll();
     list.child(optionRow(
       "kanban-home-option-all",
       !this.kanbanHomeFilter,
       null,
       "All",
-      countEl(allCount, !this.kanbanHomeFilter),
-      `Show Kanban cards from all available homes (${allCount})`,
+      null,
+      "Show Kanban cards from all available homes",
       (cx) => this.selectKanbanHomeFilter(null, cx),
     ));
-    for (const h of homes) {
+    for (const h of this.homes()) {
       const selected = this.kanbanHomeFilter === h.key;
-      const n = counts.get(h.key) ?? 0;
       const dot = !h.available
         ? div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)
         : h.isMain
@@ -4311,10 +4284,10 @@ export default class FmBoard extends View {
             .border(1).border_color(t.blocked).bg(t.blocked + "18")
             .font_family(DATA_FONT).text_size(this.fs(9.5)).font_semibold().text_color(t.blocked)
             .child("Unavailable")
-        : countEl(n, selected);
+        : null;
       const tip = !h.available
         ? `${h.label} · Unavailable: ${h.unavailableReason}`
-        : `${h.label}${h.homePath ? ` (${h.homePath})` : ""} · ${n} ${n === 1 ? "card" : "cards"}`;
+        : `${h.label} (${h.homePath})`;
       list.child(optionRow(
         `kanban-home-option-${h.key}`,
         selected,
@@ -4325,18 +4298,13 @@ export default class FmBoard extends View {
         (cx) => this.selectKanbanHomeFilter(h.key, cx),
       ));
     }
-    const headerMeta = unavailableCount > 0
-      ? `${homes.length} homes · ${unavailableCount} unavailable`
-      : `${homes.length} ${homes.length === 1 ? "home" : "homes"}`;
     return v_flex().id("kanban-home-menu").track_focus(this.homeMenuFocus)
       .w(284).p(8).gap(6).rounded(10).bg(t.popover).border(1).border_color(t.border).shadow_lg()
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.homeMenuOpen = false; cx.stop_propagation(); cx.notify(); }
       })
-      .child(h_flex().gap(8).pb(6).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_1().min_w(0).text_size(this.fs(11.5)).font_semibold().text_color(t.foreground).child("Kanban homes"))
-        .child(div().flex_none().font_family(DATA_FONT).text_size(this.fs(10))
-          .text_color(unavailableCount > 0 ? t.blocked : t.dim).child(headerMeta)))
+      .child(div().pb(6).border_b(1).border_color(t.border)
+        .text_size(this.fs(11.5)).font_semibold().text_color(t.foreground).child("Kanban homes"))
       .child(list)
       .when(Boolean(this.secondmatesRegistryError), (el) => el.child(
         div().id("kanban-home-registry-error").pt(5).border_t(1).border_color(t.border)

@@ -2,7 +2,7 @@
 
 A Herdr layout with a Firstmate task board, read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
 Requires Herdr 0.1.18 or later (for terminal `link_handlers`).
-It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools. The Projects remote counts and the tests also need Python 3 as `python3` on `PATH`.
+It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools.
 
 To add it using Herdr's sharing steps:
 
@@ -58,5 +58,5 @@ Cmd/Ctrl-clicking an existing local Markdown file path (`.md`) printed in a Herd
 
 The preview is a headless render of an HTML replica of the board, using fictional projects and tasks.
 
-`node --test tests/` runs the tests; it needs only Node.js, Git, and Python 3 (`python3` on `PATH`), not Herdr. [RECIPE.md](RECIPE.md#done-when) lists what they check.
+`node --test tests/` runs the tests; it needs only Node.js and Git, not Herdr. [RECIPE.md](RECIPE.md#done-when) lists what they check.
 This repository has no CI and declares that to no-mistakes in `.no-mistakes.yaml`.

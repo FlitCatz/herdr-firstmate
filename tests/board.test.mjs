@@ -264,7 +264,8 @@ test("the Projects row renders Git counts, distinguishes unknown values, and omi
       if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0? new.txt\0`);
       if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\n");
       if (args.includes("--is-shallow-repository")) return success("false\n");
-      if (args.includes("fetch")) return success("2\t0\n");
+      if (args.includes("fetch")) return success(`= ${commit} ${commit} refs/fm-board/upstream\n`);
+      if (args.includes("rev-list")) return success("2\t0\n");
       return { code: 1, stdout: "", stderr: "" };
     },
   });
@@ -308,11 +309,12 @@ test("A hung Git check ends on its deadline, and an empty registry read uses no 
       if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\n");
       if (args.includes("--is-shallow-repository")) return success("false\n");
       if (args.includes("fetch")) {
-        const fetched = success("0\t0\n");
+        const fetched = success(`= ${commit} ${commit} refs/fm-board/upstream\n`);
         // Settles only when released, as when ssh holds the output of a stopped fetch open.
         if (fetchHangs && args.includes("/fictional/workshop")) return new Promise((resolve) => releases.push(() => resolve(fetched)));
         return fetched;
       }
+      if (args.includes("rev-list")) return success("0\t0\n");
       return { code: 1, stdout: "", stderr: "" };
     },
   });

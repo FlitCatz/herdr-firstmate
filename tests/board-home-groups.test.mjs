@@ -11,7 +11,7 @@ const baseSnapshot = JSON.parse(await readFile(snapshotFile, "utf8"));
 const HOME = baseSnapshot.fm_home;
 
 function element() {
-  const node = { id: null, click: null, hover: null, keyDown: null, kids: [], calls: [] };
+  const node = { id: null, click: null, hover: null, keyDown: null, openChange: null, kids: [], calls: [] };
   const self = new Proxy(node, {
     get(target, name) {
       if (name === "node") return target;
@@ -21,6 +21,7 @@ function element() {
         else if (name === "on_click") target.click = args[0];
         else if (name === "on_hover") target.hover = args[0];
         else if (name === "on_key_down") target.keyDown = args[0];
+        else if (name === "on_open_change") target.openChange = args[0];
         else if (name === "child" || name === "trigger" || name === "content") target.kids.push(args[0]);
         else if (name === "children") target.kids.push(...args[0]);
         else if (name === "when" && args[0]) args[1](self);
@@ -36,11 +37,13 @@ function drawn(tree) {
   const walk = (kid, collectIds) => {
     if (kid === null || kid === undefined) return "";
     if (typeof kid !== "object") return String(kid);
-    const { id, click, hover, keyDown, kids, calls } = kid.node;
+    const { id, click, hover, keyDown, openChange, kids, calls } = kid.node;
     const childIds = [];
     if (id !== null && collectIds) collectIds.push(id);
     const entry = id === null ? null : { id, click, hover, keyDown, calls, childIds, text: "" };
     if (entry) out.push(entry);
+    // A popover opens when its trigger, its first child, is pressed.
+    if (openChange) kids[0].node.click = (_e, cx) => openChange(true, cx);
     const text = kids.map((k) => walk(k, entry ? childIds : collectIds)).filter(Boolean).join(" ");
     if (entry) entry.text = text;
     return text;
@@ -345,25 +348,24 @@ test("compact home filter sits next to project tabs, composes with project tabs 
   const mate1Md = "- mate-one - First mate (home: /fictional/mates/mate-one; scope: one; projects: maple-workshop, cedar-tools; added 2026-11-26)";
   const bothMatesMd = `${mate1Md}\n- mate-two - Second mate (home: /fictional/mates/mate-two; scope: two; projects: orchard-atlas; added 2026-11-27)`;
 
-  const store = memoryStore();
   const b = await mountBoard({
     snapshot: mainSnap,
     secondmatesMd: mate1Md,
     homeSnapshots: { "mate-one": mate1Snap },
-    store,
-    ui: { homeMenu: true },
   });
 
   // Compact home filter lives inside kanban-project-tabs-wrap beside kanban-project-tabs (no nested tab strip).
   const wrap = b.item("kanban-project-tabs-wrap");
   assert.ok(wrap);
-  assert.ok(wrap.childIds.includes("kanban-home-toggle") || b.ids.includes("kanban-home-toggle"));
+  assert.ok(wrap.childIds.includes("kanban-home-toggle"));
   assert.ok(b.ids.indexOf("kanban-home-toggle") > b.ids.indexOf("kanban-search"));
   assert.ok(b.ids.indexOf("kanban-home-toggle") < b.ids.indexOf("kanban-project-tabs"));
   assert.ok(b.ids.indexOf("kanban-project-tabs") < b.ids.indexOf("board"));
   assert.match(b.text("kanban-home-toggle"), /Home.*All/);
 
   // Home menu lists All, Firstmate, and mate-one with counts.
+  assert.ok(!b.ids.includes("kanban-home-menu"));
+  b.click("kanban-home-toggle");
   assert.ok(b.ids.includes("kanban-home-menu"));
   assert.match(b.text("kanban-home-option-all"), /All.*4/);
   assert.match(b.text("kanban-home-option-firstmate"), /Firstmate.*2/);
@@ -389,8 +391,7 @@ test("compact home filter sits next to project tabs, composes with project tabs 
   assert.deepEqual(b.drawnCards(), ["mate:mate-one:m1-maple"]);
 
   // Switch home back to All while keeping maple-workshop project tab -> both main-maple and m1-maple.
-  b.view.homeMenuOpen = true;
-  b.redraw();
+  b.click("kanban-home-toggle");
   b.click("kanban-home-option-all");
   assert.deepEqual(b.drawnCards().sort(), ["main-maple", "mate:mate-one:m1-maple"]);
 
@@ -400,8 +401,7 @@ test("compact home filter sits next to project tabs, composes with project tabs 
   b.redraw();
   b.click("kanban-project-row-maple-workshop");
   assert.deepEqual(b.drawnCards().sort(), ["main-orchard", "mate:mate-one:m1-cedar"]);
-  b.view.homeMenuOpen = true;
-  b.redraw();
+  b.click("kanban-home-toggle");
   b.click("kanban-home-option-firstmate");
   assert.deepEqual(b.drawnCards(), ["main-orchard"], "Firstmate + hidden maple-workshop leaves only main-orchard");
 
@@ -410,8 +410,7 @@ test("compact home filter sits next to project tabs, composes with project tabs 
   b.redraw();
   b.click("kanban-show-all");
   await b.reload({ nextSecondmatesMd: bothMatesMd, nextHomeSnapshots: { "mate-one": mate1Snap, "mate-two": mate2Snap } });
-  b.view.homeMenuOpen = true;
-  b.redraw();
+  b.click("kanban-home-toggle");
   assert.ok(b.ids.includes("kanban-home-option-mate:mate-two"), "newly registered secondmate appears in home filter on reload");
   assert.match(b.text("kanban-home-option-mate:mate-two"), /mate-two.*1/);
   b.click("kanban-home-option-mate:mate-two");
@@ -419,53 +418,83 @@ test("compact home filter sits next to project tabs, composes with project tabs 
   assert.equal(b.text("home-tag-mate:mate-two:m2-orchard"), "mate-two");
 });
 
-test("selected Kanban home filter persists across reloads and restarts, handles malformed values, and closes on Escape", async () => {
+test("selected Kanban home stays across refreshes but not restarts, and its menu closes on Escape and in Chains", async () => {
   const mainSnap = makeSnapshot(HOME, [makeRecord({ id: "m-1", title: "Main task" })]);
   const mateSnap = makeSnapshot("/fictional/mates/mate-one", [makeRecord({ id: "s-1", title: "Mate task" })]);
   const secondmatesMd = "- mate-one - Mate one (home: /fictional/mates/mate-one; scope: one; projects: maple-workshop; added 2026-11-26)";
   const store = memoryStore();
 
-  const first = await mountBoard({ snapshot: mainSnap, secondmatesMd, homeSnapshots: { "mate-one": mateSnap }, store, ui: { homeMenu: true } });
+  const first = await mountBoard({ snapshot: mainSnap, secondmatesMd, homeSnapshots: { "mate-one": mateSnap }, store });
+  first.click("kanban-home-toggle");
   first.click("kanban-home-option-mate:mate-one");
-  assert.equal(store.getItem("kanbanHomeFilter"), "mate:mate-one");
   assert.deepEqual(first.drawnCards(), ["mate:mate-one:s-1"]);
-
-  // Reload retains selection.
   await first.reload();
-  assert.equal(first.view.kanbanHomeFilter, "mate:mate-one");
   assert.deepEqual(first.drawnCards(), ["mate:mate-one:s-1"]);
 
-  // Restart with shared store retains selection.
   const restarted = await mountBoard({ snapshot: mainSnap, secondmatesMd, homeSnapshots: { "mate-one": mateSnap }, store });
-  assert.equal(restarted.view.kanbanHomeFilter, "mate:mate-one");
-  assert.deepEqual(restarted.drawnCards(), ["mate:mate-one:s-1"]);
+  assert.match(restarted.text("kanban-home-toggle"), /All/);
+  assert.deepEqual(restarted.drawnCards().sort(), ["m-1", "mate:mate-one:s-1"]);
 
   // Escape closes the open home menu before anything else.
-  restarted.view.homeMenuOpen = true;
+  restarted.click("kanban-home-toggle");
   restarted.view.keys.focus();
   restarted.redraw();
   assert.ok(restarted.ids.includes("kanban-home-menu"));
   restarted.keyDown("root", "escape");
-  assert.equal(restarted.view.homeMenuOpen, false);
   assert.ok(!restarted.ids.includes("kanban-home-menu"));
 
   // Switching to Chains omits the Kanban home filter and closes its menu.
-  restarted.view.homeMenuOpen = true;
-  restarted.redraw();
+  restarted.click("kanban-home-toggle");
   restarted.click("view-mode-chains");
-  assert.equal(restarted.view.homeMenuOpen, false);
   assert.ok(!restarted.ids.includes("kanban-home-toggle"));
+  restarted.click("view-mode-kanban");
+  assert.ok(!restarted.ids.includes("kanban-home-menu"));
 
-  // Malformed stored values fall back cleanly to All.
-  for (const bad of ["", "   ", "mate:", "invalid-value"]) {
-    const safe = await mountBoard({ snapshot: mainSnap, secondmatesMd, homeSnapshots: { "mate-one": mateSnap }, store: memoryStore({ kanbanHomeFilter: bad }) });
-    assert.equal(safe.view.kanbanHomeFilter, null, `malformed ${JSON.stringify(bad)} falls back to All`);
-  }
+  // A mate removed from data/secondmates.md returns the selection to All.
+  await first.reload({ nextSecondmatesMd: "" });
+  assert.match(first.text("kanban-home-toggle"), /All/);
+  assert.deepEqual(first.drawnCards(), ["m-1"]);
+});
 
-  // If a persisted mate is retired (removed from data/secondmates.md), selection resets cleanly to All.
-  const retired = await mountBoard({ snapshot: mainSnap, secondmatesMd: "", store: memoryStore({ kanbanHomeFilter: "mate:mate-one" }) });
-  assert.equal(retired.view.kanbanHomeFilter, null);
-  assert.deepEqual(retired.drawnCards(), ["m-1"]);
+test("the Board focus command and its keys act only on drawn cards, by home and id", async () => {
+  const hold = (title) => [captainHold("hold", title, "Pick | A: One | B: Two | Recommended: A")];
+  const b = await mountBoard({
+    snapshot: makeSnapshot(HOME, hold("Main hold")),
+    secondmatesMd: mateLine("mate-a"),
+    homeSnapshots: { "mate-a": makeSnapshot("/fictional/mates/mate-a", hold("Mate hold")) },
+  });
+  const pick = (id) => { b.click("kanban-home-toggle"); b.click(`kanban-home-option-${id}`); };
+  const focusCommand = () => { b.view.handleCommand("focus", b.cx); b.redraw(); };
+
+  pick("mate:mate-a");
+  focusCommand();
+  b.keyDown("root", "/", {}, "?");
+  assert.deepEqual(b.drafts, [], "the main task with the same id is hidden and must not be drafted");
+  b.keyDown("root", "enter");
+  assert.ok(!b.ids.includes("state-mate:mate-a:hold"), "Enter folds the drawn mate card");
+  b.keyDown("root", "enter");
+  focusCommand();
+  assert.equal(b.view.cursorId, "mate:mate-a:hold");
+
+  // Under All the remembered mate card is restored, not the main card with the same id.
+  pick("all");
+  focusCommand();
+  assert.equal(b.view.cursorId, "mate:mate-a:hold");
+
+  // A main card picked earlier takes no keys once the filter hides it, in or out of Focus.
+  b.click("card-hold");
+  pick("mate:mate-a");
+  b.keyDown("root", "/", {}, "?");
+  assert.deepEqual(b.drafts, []);
+  pick("all");
+  b.keyDown("root", "f");
+  assert.equal(b.view.focusId, "hold");
+  pick("mate:mate-a");
+  b.keyDown("root", "enter");
+  assert.deepEqual(b.drafts, []);
+  pick("all");
+  b.keyDown("root", "enter");
+  assert.deepEqual(b.drafts, ["[Board answer] hold: A (One)"]);
 });
 
 test("duplicate task IDs across homes stay distinct in Kanban, folding, search, cursor nav, dependencies, topics, and live workers", async () => {
@@ -557,8 +586,7 @@ test("duplicate task IDs across homes stay distinct in Kanban, folding, search, 
   assert.equal(b.view.cursorId, "mate:mate-dup:shared-id");
 
   // Dependency Inspector node click temporarily reveals a home-filtered main card without changing the filter.
-  b.view.homeMenuOpen = true;
-  b.redraw();
+  b.click("kanban-home-toggle");
   b.click("kanban-home-option-mate:mate-dup");
   assert.ok(!b.drawnCards().includes("shared-id"));
   b.click("dep-inspector-toggle");
@@ -589,8 +617,8 @@ test("unavailable registered homes stay visible in the home filter and explain t
       "good-mate": goodMateSnap,
       "missing-mate": { error: "Home folder not found: /fictional/mates/missing-mate" },
     },
-    ui: { homeMenu: true },
   });
+  b.click("kanban-home-toggle");
 
   // Main and good mate still load normally despite unavailable registered homes.
   assert.deepEqual(b.drawnCards().sort(), ["main-ok", "mate:good-mate:good-task"]);
@@ -609,8 +637,7 @@ test("unavailable registered homes stay visible in the home filter and explain t
   assert.match(b.text("kanban-home-unavailable-reason"), /Home folder not found: \/fictional\/mates\/missing-mate/);
 
   // Selecting remote-mate explains that remote homes are not read locally.
-  b.view.homeMenuOpen = true;
-  b.redraw();
+  b.click("kanban-home-toggle");
   b.click("kanban-home-option-mate:remote-mate");
   assert.match(b.text("kanban-home-unavailable-reason"), /Remote home on build-box is not read locally/);
 
@@ -710,7 +737,7 @@ cat "$backlog"
       ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
       FolderViewer: class { constructor() { this.root = null; } close() {} },
       readProjectGit: async () => new Map(),
-      props: () => ({ home: mainDir, collapsed: [], ui: { homeMenu: true } }),
+      props: () => ({ home: mainDir, collapsed: [] }),
       checking: () => false, theme: () => theme, settings: () => ({ font_size: 14 }),
       terminals: () => [], focused: () => null, nextCommand: () => Promise.resolve(null),
       run: () => {}, layout: () => null, setShared: () => {}, appHome: () => sandbox,
@@ -729,6 +756,7 @@ cat "$backlog"
     let items = drawn(view.render(cx));
     const text = (id) => items.find((x) => x.id === id)?.text;
     const click = (id) => { items.find((x) => x.id === id).click({}, cx); items = drawn(view.render(cx)); };
+    click("kanban-home-toggle");
 
     assert.equal(text("home-tag-live-main-card"), "Firstmate");
     assert.equal(text("home-tag-mate:mate-ok:live-mate-card"), "mate-ok");
@@ -739,13 +767,11 @@ cat "$backlog"
     click("kanban-home-option-mate:mate-unreadable");
     assert.match(text("kanban-home-unavailable-reason"), /Backlog file is unreadable/);
 
-    view.homeMenuOpen = true;
-    items = drawn(view.render(cx));
+    click("kanban-home-toggle");
     click("kanban-home-option-mate:mate-missing-backlog");
     assert.match(text("kanban-home-unavailable-reason"), /Backlog file not found/);
 
-    view.homeMenuOpen = true;
-    items = drawn(view.render(cx));
+    click("kanban-home-toggle");
     click("kanban-home-option-mate:mate-missing-dir");
     assert.match(text("kanban-home-unavailable-reason"), /Home folder not found/);
   } finally {
@@ -797,6 +823,11 @@ test("Done cap across multiple homes keeps newest completion dates and a termina
   // A worker that just finished has no completion date yet and counts as the newest.
   const orphan = { ...mainTask, id: "just-finished", current_state: { ...mainTask.current_state, state: "done" } };
   await b.reload({ nextSnapshot: makeSnapshot(HOME, mainRecords, [mainTask, orphan]) });
+  assert.deepEqual(b.item("list-done").childIds.slice(0, 2), ["card-just-finished", "card-main-newest"]);
+
+  // Undated Done records are history: 22 of them never push a dated card out of the 20 shown.
+  const undated = mateRecords.map((r) => ({ ...r, completion: { date: null, verb: null } }));
+  await b.reload({ nextHomeSnapshots: { "mate-old": makeSnapshot(mateHome, undated) } });
   assert.deepEqual(b.item("list-done").childIds.slice(0, 2), ["card-just-finished", "card-main-newest"]);
 });
 
@@ -901,6 +932,21 @@ test("a registered mate leaves Today, NEXT MOVE, Projects, Files sources, Chains
   assert.deepEqual(look(withMate), alone);
 });
 
+test("a mate whose backlog file is missing is Unavailable even with live workers", async () => {
+  const snap = makeSnapshot("/fictional/mates/ops", [], [makeTask("run")]);
+  snap.backlog.present = false;
+  const b = await mountBoard({
+    snapshot: makeSnapshot(HOME, [makeRecord({ id: "main-task", title: "Main" })]),
+    secondmatesMd: mateLine("ops"),
+    homeSnapshots: { ops: snap },
+  });
+  assert.deepEqual(b.drawnCards(), ["main-task"]);
+  b.click("kanban-home-toggle");
+  assert.equal(b.text("kanban-home-state-mate:ops"), "Unavailable");
+  b.click("kanban-home-option-mate:ops");
+  assert.match(b.text("kanban-home-unavailable-reason"), /Backlog file not found: \/fictional\/mates\/ops/);
+});
+
 test("a hung or broken mate leaves the main home and other mates drawn and becomes Unavailable", async () => {
   const one = (id) => makeSnapshot(`/fictional/mates/${id}`, [makeRecord({ id: `${id}-task`, title: id })]);
   const unobserved = makeTask("odd", { current_state: { state: "unknown" } });
@@ -910,8 +956,13 @@ test("a hung or broken mate leaves the main home and other mates drawn and becom
     homeSnapshots: { good: one("good"), odd: makeSnapshot("/fictional/mates/odd", [], [unobserved]) },
     exec: async (cmd) => (cmd === "hc" ? { code: 0, stdout: "not json", stderr: "" } : { code: 0, stdout: "{}", stderr: "" }),
     hung: ["slow"],
-    ui: { homeMenu: true },
   });
+  b.click("kanban-home-toggle");
+  b.click("kanban-home-option-mate:slow");
+  assert.ok(!b.ids.includes("kanban-home-unavailable"), "a home still being read is not called unavailable");
+  b.click("kanban-home-toggle");
+  b.click("kanban-home-option-all");
+  b.click("kanban-home-toggle");
   assert.equal(b.view.loading, false, "the main refresh ended without the hung mate");
   assert.deepEqual(b.drawnCards().sort(), ["main-task", "mate:good:good-task"]);
   assert.equal(b.text("kanban-home-state-mate:odd"), "Unavailable");
@@ -924,29 +975,24 @@ test("a hung or broken mate leaves the main home and other mates drawn and becom
   assert.deepEqual(b.drawnCards().sort(), ["main-task", "mate:good:good-task"]);
 });
 
-test("a registry that cannot be read keeps the known homes, cards, and saved filter; a missing one clears them", async () => {
+test("a registry that cannot be read keeps the known homes, cards, and selection; a missing one clears them", async () => {
   const opts = {
     snapshot: makeSnapshot(HOME, [makeRecord({ id: "main-task", title: "Main" })]),
     homeSnapshots: { ops: makeSnapshot("/fictional/mates/ops", [makeRecord({ id: "ops-task", title: "Ops" })]) },
   };
-  const store = memoryStore({ kanbanHomeFilter: "mate:ops" });
-  const b = await mountBoard({ ...opts, secondmatesMd: mateLine("ops"), store });
+  const b = await mountBoard({ ...opts, secondmatesMd: mateLine("ops") });
+  b.click("kanban-home-toggle");
+  b.click("kanban-home-option-mate:ops");
   await b.reload({ nextSecondmatesMd: new Error("I/O error") });
   assert.deepEqual(b.drawnCards(), ["mate:ops:ops-task"]);
-  assert.equal(store.getItem("kanbanHomeFilter"), "mate:ops");
-  b.view.homeMenuOpen = true;
-  b.redraw();
+  assert.match(b.text("kanban-home-toggle"), /ops/);
+  assert.ok(!b.ids.includes("kanban-home-unavailable"));
+  b.click("kanban-home-toggle");
   assert.match(b.text("kanban-home-registry-error"), /I\/O error/);
   await b.reload({ nextSecondmatesMd: mateLine("ops") });
   assert.ok(!b.ids.includes("kanban-home-registry-error"));
 
-  // A Board that starts while the registry is unreadable keeps the remembered home and explains it.
-  const started = await mountBoard({ ...opts, secondmatesMd: new Error("I/O error"), store });
-  assert.equal(store.getItem("kanbanHomeFilter"), "mate:ops");
-  assert.match(started.text("kanban-home-toggle"), /ops/);
-  assert.match(started.text("kanban-home-unavailable-reason"), /I\/O error/);
-
   await b.reload({ nextSecondmatesMd: null });
   assert.deepEqual(b.drawnCards(), ["main-task"]);
-  assert.equal(store.getItem("kanbanHomeFilter"), "");
+  assert.match(b.text("kanban-home-toggle"), /All/);
 });

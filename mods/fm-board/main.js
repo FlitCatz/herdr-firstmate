@@ -73,7 +73,6 @@ const INDEPENDENT_OPEN_KEY = "independentOpen";
 const VIEWER_WIDTH_KEY = "viewerWidth";
 const HIDDEN_PROJECTS_KEY = "hiddenProjects";
 const KANBAN_PROJECT_TAB_KEY = "kanbanProjectTab";
-const KANBAN_HOME_FILTER_KEY = "kanbanHomeFilter";
 const MAIN_HOME_KEY = "firstmate";
 const MAIN_HOME_LABEL = "Firstmate";
 const BOARD_MIN_PX = 280;
@@ -1280,6 +1279,7 @@ function cardsFrom(snapshot, mate = null) {
     heldSince: record?.hold_set ?? record?.since ?? null,
     // The day a finished item merged, reported, or was done, for the Today strip.
     completedOn: record?.completion?.date ?? null,
+    recordDone: record?.state === "done",
     column: ownColumn,
     // The worker reported `failed:`; its card sits in Blocked and carries a red Failed label.
     failed: task?.current_state?.state === "failed",
@@ -1351,11 +1351,12 @@ export default class FmBoard extends View {
     this.open = new Set(ui.open ?? []); this.filter = ui.filter ?? null;
     this.hiddenProjects = this.loadHiddenProjects();
     this.kanbanProjectTab = this.loadKanbanProjectTab();
-    this.kanbanHomeFilter = this.normalizeKanbanHomeFilter(this.loadText(KANBAN_HOME_FILTER_KEY));
+    /** @type {string | null} */
+    this.kanbanHomeFilter = null;
     this.projectTabsScrolledTo = this.kanbanProjectTab ? null : "";
     this.projectMenuOpen = Boolean(ui.projectMenu);
     this.projectMenuFocus = cx.focus_handle();
-    this.homeMenuOpen = Boolean(ui.homeMenu);
+    this.homeMenuOpen = false;
     this.homeMenuFocus = cx.focus_handle();
     this.viewMode = ui.viewMode === "chains" || ui.viewMode === "kanban"
       ? ui.viewMode
@@ -1494,19 +1495,6 @@ export default class FmBoard extends View {
     try { localStorage.setItem(KANBAN_PROJECT_TAB_KEY, this.kanbanProjectTab ?? ""); } catch {}
   }
 
-  normalizeKanbanHomeFilter(raw) {
-    if (typeof raw !== "string") return null;
-    const value = raw.trim();
-    if (!value) return null;
-    if (value === MAIN_HOME_KEY) return MAIN_HOME_KEY;
-    if (value.startsWith("mate:") && value.length > 5 && !/\s/.test(value)) return value;
-    return null;
-  }
-
-  saveKanbanHomeFilter() {
-    try { localStorage.setItem(KANBAN_HOME_FILTER_KEY, this.kanbanHomeFilter ?? ""); } catch {}
-  }
-
   // The main home first, then every registered secondmate in registry order.
   homes() {
     const main = { key: MAIN_HOME_KEY, label: MAIN_HOME_LABEL, homePath: home(), isMain: true, available: true };
@@ -1518,26 +1506,14 @@ export default class FmBoard extends View {
     return [...(this.cards ?? []), ...[...this.mates.values()].flatMap((m) => m.cards)];
   }
 
-  // A remembered secondmate stays selected, and named, while the registry has not been read.
   selectedHomeRecord() {
-    const key = this.kanbanHomeFilter;
-    if (!key) return null;
-    return this.homes().find((h) => h.key === key) ?? {
-      key,
-      label: key.slice(mateHomeKey("").length),
-      isMain: false,
-      available: false,
-      unavailableReason: this.secondmatesRegistryError ?? "Registered secondmates are still loading",
-    };
+    return this.homes().find((h) => h.key === this.kanbanHomeFilter) ?? null;
   }
 
   /** @param {string | null} homeKey @param {import("gpui-kit").Context} cx */
   selectKanbanHomeFilter(homeKey, cx) {
-    const next = homeKey ? this.normalizeKanbanHomeFilter(homeKey) : null;
-    const changed = this.kanbanHomeFilter !== next;
-    this.kanbanHomeFilter = next;
+    this.kanbanHomeFilter = homeKey;
     this.homeMenuOpen = false;
-    if (changed) this.saveKanbanHomeFilter();
     cx.notify();
   }
 
@@ -1839,10 +1815,7 @@ export default class FmBoard extends View {
           return [entry.id, last?.home.homePath === entry.homePath ? last : { home: { ...entry, available: true }, cards: [] }];
         }));
         this.secondmatesRegistryError = null;
-        if (this.kanbanHomeFilter && !this.homes().some((h) => h.key === this.kanbanHomeFilter)) {
-          this.kanbanHomeFilter = null;
-          this.saveKanbanHomeFilter();
-        }
+        if (!this.selectedHomeRecord()) this.kanbanHomeFilter = null;
         cx.notify();
         await Promise.all(entries.map(async (entry) => {
           let mate;
@@ -1881,11 +1854,9 @@ export default class FmBoard extends View {
     if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || `Could not read home snapshot (exit ${r.code})`);
     const snapshot = JSON.parse(r.stdout);
     if (snapshot?.schema !== "fm-fleet-snapshot.v1") throw new Error(`Unsupported snapshot schema: ${snapshot?.schema ?? "missing"}`);
+    if (snapshot.backlog?.present === false) throw new Error(`Backlog file not found: ${entry.homePath}/data/backlog.md`);
     await this.readCoreStatus(snapshot, entry);
-    const missing = snapshot.backlog?.present === false ? `Backlog file not found: ${entry.homePath}/data/backlog.md` : null;
-    if (missing && !snapshot.tasks?.length) throw new Error(missing);
-    const partialReason = missing && `${missing} (showing live workers only)`;
-    return { home: { ...entry, available: true, partialReason }, cards: cardsFrom(snapshot, entry) };
+    return { home: { ...entry, available: true }, cards: cardsFrom(snapshot, entry) };
   }
 
   refreshProjectGit(cx, projectRoot) {
@@ -2777,7 +2748,7 @@ export default class FmBoard extends View {
 
   // The captain's calls in the order Kanban draws them; Focus steps through these.
   captainCards() {
-    return this.shownColumns().flatMap((col) => this.columnCards(col.id)).filter(needsCaptain);
+    return this.filteredCards().filter(needsCaptain);
   }
 
   /** @param {import("gpui-kit").Context} cx */
@@ -2840,8 +2811,8 @@ export default class FmBoard extends View {
   // Keeps the cursor on a drawn card, starting with the first.
   placeCursor() {
     const cards = this.boardCards();
-    const c = cards.find((x) => x.id === this.cursorId) ?? cards[0];
-    this.cursorId = c?.id ?? null;
+    const c = cards.find((x) => x.key === this.cursorId) ?? cards[0];
+    this.cursorId = c?.key ?? null;
     if (c) this.showCursorCard(c);
   }
 
@@ -2850,6 +2821,11 @@ export default class FmBoard extends View {
   columnCards(id) {
     return this.sections(id).flatMap((s) => this.entries(s.cards))
       .flatMap((x) => (x.topic ? x.cards : [x.card]));
+  }
+
+  // Every card the Kanban filters leave, in drawing order, collapsed columns included.
+  filteredCards() {
+    return this.shownColumns().flatMap((col) => this.columnCards(col.id));
   }
 
   // Expanded, non-empty Kanban columns in drawing order, each with its drawn cards.
@@ -3005,7 +2981,7 @@ export default class FmBoard extends View {
       if (this.viewMode !== "kanban") return false;
       if (e.key === "j" || e.key === "down") { this.moveFocus(1, cx); return true; }
       if (e.key === "k" || e.key === "up") { this.moveFocus(-1, cx); return true; }
-      const c = (this.cards ?? []).find((x) => x.key === this.focusId);
+      const c = this.filteredCards().find((x) => x.key === this.focusId);
       if (!c) return false;
       if (e.key_char === "?") { this.askCard([c.id], c.title, cx); return true; }
       if (e.key === "enter") {
@@ -3025,7 +3001,7 @@ export default class FmBoard extends View {
       if (e.key === "j" || e.key === "down") { this.moveCursor(1, cx); return true; }
       if (e.key === "k" || e.key === "up") { this.moveCursor(-1, cx); return true; }
     }
-    const c = (this.viewMode === "kanban" ? this.kanbanCards() : this.cards ?? []).find((x) => x.key === this.cursorId);
+    const c = (this.viewMode === "kanban" ? this.filteredCards() : this.cards ?? []).find((x) => x.key === this.cursorId);
     if (!c) return false;
     const key = c.key;
     if (e.key_char === "?" && !c.mate) { this.askCard([c.id], c.title, cx); return true; }
@@ -4127,7 +4103,7 @@ export default class FmBoard extends View {
       for (const c of this.independentCards()) ids.push(c.id);
       return ids;
     }
-    return this.shownColumns().flatMap((col) => this.columnCards(col.id)).map((c) => c.key);
+    return this.filteredCards().map((c) => c.key);
   }
 
   shownColumns() {
@@ -4338,9 +4314,7 @@ export default class FmBoard extends View {
         : countEl(n, selected);
       const tip = !h.available
         ? `${h.label} · Unavailable: ${h.unavailableReason}`
-        : h.partialReason
-          ? `${h.label} · ${n} ${n === 1 ? "card" : "cards"} · ${h.partialReason}`
-          : `${h.label}${h.homePath ? ` (${h.homePath})` : ""} · ${n} ${n === 1 ? "card" : "cards"}`;
+        : `${h.label}${h.homePath ? ` (${h.homePath})` : ""} · ${n} ${n === 1 ? "card" : "cards"}`;
       list.child(optionRow(
         `kanban-home-option-${h.key}`,
         selected,
@@ -4372,21 +4346,16 @@ export default class FmBoard extends View {
         .text_size(this.fs(10)).text_color(t.dim).child("Composes with project tabs in Kanban."));
   }
 
-  // Explains why a selected registered home's files are unavailable (or partially missing).
+  // Explains why a selected registered home's files are unavailable.
   homeUnavailableBanner(t) {
     const selected = this.selectedHomeRecord();
-    if (!selected || (selected.available && !selected.partialReason)) return null;
-    const isUnavailable = !selected.available;
-    const heading = isUnavailable
-      ? `${selected.label} home files are unavailable`
-      : `${selected.label} backlog file is missing`;
-    const reason = isUnavailable ? selected.unavailableReason : selected.partialReason;
+    if (!selected || selected.available) return null;
     return h_flex().id("kanban-home-unavailable").flex_none().gap(10).items_center().flex_wrap()
       .px(10).py(7).rounded(6).bg(t.blocked + "14").border(1).border_color(t.blocked)
       .child(div().flex_none().w(7).h(7).rounded(3.5).bg(t.blocked))
       .child(v_flex().flex_1().min_w(180).gap(2)
-        .child(div().text_size(this.fs(11.5)).font_semibold().text_color(t.foreground).child(heading))
-        .child(div().id("kanban-home-unavailable-reason").text_size(this.fs(11)).text_color(t.muted).child(reason)))
+        .child(div().text_size(this.fs(11.5)).font_semibold().text_color(t.foreground).child(`${selected.label} home files are unavailable`))
+        .child(div().id("kanban-home-unavailable-reason").text_size(this.fs(11)).text_color(t.muted).child(selected.unavailableReason)))
       .child(this.button("kanban-home-show-all", "Show all homes", t, (cx) => this.selectKanbanHomeFilter(null, cx)));
   }
 
@@ -4528,13 +4497,15 @@ export default class FmBoard extends View {
   cardsIn(id) {
     const q = this.query.toLowerCase();
     const all = this.kanbanCards().filter((c) => c.column === id
-      && ((this.isKanbanHomeVisible(c) && this.isKanbanProjectVisible(c)) || this.pointedId === (c.key))
+      && ((this.isKanbanHomeVisible(c) && this.isKanbanProjectVisible(c)) || this.pointedId === c.key)
       && (!q || searchText(c).includes(q)));
     // Highest priority first; equal or unset priorities keep backlog order (sort is stable).
     const rank = (c) => c.priority ?? Infinity;
     if (id === "done" && all.some((c) => c.mate !== all[0].mate)) {
-      // Each home lists its Done cards oldest first; undated ones just finished.
-      all.sort((a, b) => (a.completedOn ?? "9999").localeCompare(b.completedOn ?? "9999"));
+      // Oldest first. An undated card whose record is still active just finished; an undated Done
+      // record is history.
+      const day = (c) => c.completedOn ?? (c.recordDone ? "" : "9999");
+      all.sort((a, b) => day(a).localeCompare(day(b)));
     }
     return id === "done" ? all.slice(-DONE_LIMIT).reverse() : all.sort((a, b) => rank(a) - rank(b));
   }

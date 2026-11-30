@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Captain's Call",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "width": 720,
+    "height": 0.86
+  },
+  "palette": [
+    {
+      "title": "Captain's Call Decisions",
+      "command": "mod.open",
+      "args": {
+        "name": "fm-decisions"
+      },
+      "words": "decisions holds captain call board"
+    }
+  ]
+}

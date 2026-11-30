@@ -1,6 +1,6 @@
 # Firstmate for Herdr
 
-A Herdr window with a task board, read-only Files viewer, read-only Markdown terminal-link viewer, and a tab bar with PR and Board buttons.
+A Herdr window with a task board, independent Captain's Call decision popup (`fm-decisions`), read-only Files viewer, read-only Markdown terminal-link viewer, and a tab bar with PR and Board buttons.
 
 ![Firstmate for Herdr](preview.png)
 
@@ -216,7 +216,9 @@ Herdr publishes a new tab to `spaces()` after `run("tab.new")` returns, not duri
 Once the view sees a published tab with exactly that tagged name holding an `fm-md-viewer` pane, it records that tab for its exact file path in `shared("fm-md-viewer.tabs")`, clears its pending entry, and renames the tab to the plain file name with `tab.rename`; the registry persists across restarts and is pruned only against live tabs and panes.
 Its `main.js` renders the file with Herdr's native `TextView.markdown` (`.selectable(true).raw_html(false)`), displays the filename, a `Read-only` badge, and the truncated path using active `theme()` colors.
 
-During `herdr-app check`, the Board skips startup reads, helper commands, watches, and refresh timers, the tab bar skips panel persistence and layout commands, and `fm-md-viewer` skips its file read and tab binding.
+`fm-decisions` is an independent overlay dialog mod (`place: "none"`, `overlay: { kind: "dialog", width: 720, height: 0.8 }`, palette entry for `mod.open:fm-decisions`) with pure projection, draft-formatting, keyboard, and receipt-reconciliation logic in `state.js` and native GPUI views in `main.js`. It resolves the Firstmate home from `props().home`, falling back to the `fm-board` block in `layout()` (or `layouts/firstmate.json` under `appHome()`), reads `fm-fleet-snapshot.sh --json` (watching `state/` and `data/` with a 30-second fallback), and drafts `[Board answer] <task-ids>: ... ` into the verified live Firstmate terminal via the same clipboard-preserving `agent.focus` + `terminal.paste` flow without pressing Enter or merging PRs. It retains unsent drafts and session-local reply status across close/reopen in `sessionStorage` without adding any new storage or sync contract, and promotes a reply to `Recorded` only when a subsequent valid snapshot shows a new `fm-captain-hold` resolution block with `Resolution mode: answered` or `released` for every covered task ID.
+
+During `herdr-app check`, the Board skips startup reads, helper commands, watches, and refresh timers, the tab bar skips panel persistence and layout commands, `fm-decisions` skips snapshot reads, watches, and timers, and `fm-md-viewer` skips its file read and tab binding.
 
 ## Watch out
 
@@ -246,9 +248,9 @@ The layout and mods expect Herdr's shipped `workspace-chrome`, `spaces`, `agents
 
 ## Done when
 
-All three mod folders (`fm-board`, `fm-tabs`, `fm-md-viewer`) pass `herdr-app check`.
+All four mod folders (`fm-board`, `fm-decisions`, `fm-tabs`, `fm-md-viewer`) pass `herdr-app check`.
 
-`node --test tests/` passes: it draws the board outside Herdr from `tests/fixtures/snapshot.json`, a fictional snapshot in the shape `fm-fleet-snapshot.sh` prints, and checks the `Files` button, Files viewer syntax colors, the Todo `Later` group and Held groups, the `Later & waiting` visibility toggle and combined hidden count (including persistence and filter composition), the open decisions with their answer drafts, hiding retained decision options on done cards, the Today strip, NEXT MOVE, card bars, Focus keys, Kanban home attribution and filtering (including multiple registered secondmates, dynamic mate addition, duplicate task ids across homes, unavailable or unreadable homes, and home/project filter composition), Kanban project focus tabs, Projects row tags and Git counts, per-project visibility filtering, and persistence, Board keyboard navigation/folding/escape, PR links with and without the PR viewer mod, the tab group below the board, the Registered checks section, folder-watch cleanup, Files viewer Git status marks and path guards, check-mode side-effect guards, and `fm-md-viewer` link routing, same-file tab reuse, and read-only Markdown rendering. Temporary Git repositories also exercise origin matching, divergence, working-copy changes, and read-only remote lookups, including timeouts.
+`node --test tests/` passes: it draws the board outside Herdr from `tests/fixtures/snapshot.json`, a fictional snapshot in the shape `fm-fleet-snapshot.sh` prints, and checks the `Files` button, Files viewer syntax colors, the Todo `Later` group and Held groups, the `Later & waiting` visibility toggle and combined hidden count (including persistence and filter composition), the open decisions with their answer drafts, hiding retained decision options on done cards, the Today strip, NEXT MOVE, card bars, Focus keys, Kanban home attribution and filtering (including multiple registered secondmates, dynamic mate addition, duplicate task ids across homes, unavailable or unreadable homes, and home/project filter composition), Kanban project focus tabs, Projects row tags and Git counts, per-project visibility filtering, and persistence, Board keyboard navigation/folding/escape, PR links with and without the PR viewer mod, the tab group below the board, the Registered checks section, folder-watch cleanup, Files viewer Git status marks and path guards, check-mode side-effect guards, `fm-decisions` List-first flow, keyboard/editor focus isolation, stable routing across reorders, preset and multiline free-text drafting, refresh failure and unconfirmed vs recorded receipt reconciliation, and `fm-md-viewer` link routing, same-file tab reuse, and read-only Markdown rendering. Temporary Git repositories also exercise origin matching, divergence, working-copy changes, and read-only remote lookups, including timeouts.
 
 The layout opens with the configured Firstmate home, displays the board and panel controls, and switching spaces restores each space's selected panel.
 

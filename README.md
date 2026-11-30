@@ -1,6 +1,6 @@
 # Firstmate for Herdr
 
-A Herdr layout with a Firstmate task board, read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
+A Herdr layout with a Firstmate task board, independent Captain's Call decision popup (`fm-decisions`), read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
 Requires Herdr 0.1.18 or later (for terminal `link_handlers`).
 It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools.
 The optional Projects remote lookup and the tests also need Python 3.
@@ -8,7 +8,7 @@ The optional Projects remote lookup and the tests also need Python 3.
 To add it using Herdr's sharing steps:
 
 1. Read [RECIPE.md](RECIPE.md) and the files first: the board runs programs, including Firstmate scripts and `hc`, and reads the Firstmate home, its registered local secondmate homes, and selected project folders outside the mod folder.
-2. Copy `layouts/firstmate.json` into your Herdr home's `layouts/` and the three `mods/` folders (`fm-board`, `fm-tabs`, `fm-md-viewer`) into its `mods/`, leaving the recipe, preview, and tests out.
+2. Copy `layouts/firstmate.json` into your Herdr home's `layouts/` and the four `mods/` folders (`fm-board`, `fm-decisions`, `fm-tabs`, `fm-md-viewer`) into its `mods/`, leaving the recipe, preview, and tests out.
    The layout's PR panel shows the separate [herdr-pr-viewer](https://github.com/FlitCatz/herdr-pr-viewer) mod: install it as its README says, or remove the `pr` block from the layout's panel stack if you do not want it (the tab bar's PR button only appears while that block exists).
    The default Herdr home is `~/.config/herdr-app`.
    Never overwrite a name: rename the incoming layout or mod and update its layout references and `mods/<name>/` asset paths if a name is taken.
@@ -28,6 +28,15 @@ To add it using Herdr's sharing steps:
 - `Esc`: close what is open on the Board first (Kanban Home menu, Kanban Projects menu, Files viewer, Focus mode, Dependency Inspector / Chains detail, or NEXT MOVE ring); press `Esc` again when nothing is open to return focus to the terminal (`pane.focus`)
 
 The Board is reached through the separate leader-key mod (herdr-leader-keys): `Ctrl+Space` then `b` runs `layout.select` to show the Board panel and then the Board's key command `fm-board.focus`. The leader keeps every terminal key, including `Ctrl+B`, free for the terminal.
+
+### Captain's Call decision popup (`fm-decisions`)
+
+`fm-decisions` is an independent List-first dialog overlay for the Board's pending actionable captain holds (`Answer now`). It adds a **Captain's Call Decisions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`) and can be bound in `keys.json` to `Cmd+K` (`"cmd-k": "mod.open:fm-decisions"`, unused in Herdr 0.1.18 macOS defaults):
+
+- Opens to a numbered list showing each pending hold's project and any available priority or wait age from the existing snapshot (never inventing unavailable context or urgency).
+- `1`–`9` (outside the free-text editor), `j`/`k` or `Down`/`Up` + `Enter`, or clicking a row opens its detail page; `Backspace` / `Left` (outside the editor) or `← Decision inbox` returns to the list; `r` refreshes; `Esc` or `×` closes the dialog.
+- Numbers are navigation only: drafting a preset option or multiline free-text reply routes strictly by stable task identity (`[Board answer] <task-ids>: ... `) into the verified live Firstmate terminal input without pressing Enter or merging PRs.
+- Distinguishes a drafted reply (`Drafted · waiting`) from an authoritatively recorded backlog resolution (`Recorded` only when a fresh `fm-fleet-snapshot.v1` refresh carries a new `fm-captain-hold` resolution block with `Resolution mode: answered` or `released`). A vanished row, reconciliation close, deferred/waiting hold, or failed refresh stays explicitly `Unconfirmed`.
 When the Board or one of its inputs holds keyboard focus, `fm-board` outlines its full perimeter with a 1px `accent` border (radius `10`, matching the terminal pane over the unfocused `border` outline with no layout shift). The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
 
 The board uses the Ledger look it shares with the separate PR viewer mod: hairline-ruled headings, columns split by hairlines, a status-colored bar on each card's left edge, and Geist Mono for counts and ids.

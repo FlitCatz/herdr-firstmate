@@ -154,7 +154,7 @@ The Checks tab's Registered checks section lists one row per `state/*.check.sh` 
 
 ### Projects Git status
 
-Create `config/board-project-git.json` under the Firstmate home named in the Board's `home` prop. Use the exact registered project name from `data/projects.md` as the key, enter its expected origin URL, and give the absolute path to your working copy's Git root. Use trusted local working copies outside Firstmate's projects directory.
+Create `config/board-project-git.json` under the Firstmate home named in the Board's `home` prop. Use the exact registered project name from `data/projects.md` as the key, enter its expected origin URL, and give the absolute path to your working copy's Git root. Use trusted local working copies outside Firstmate's projects directory. A working copy whose Git directory or common directory is inside Firstmate's projects directory, or cannot be identified, is not checked.
 
 ```json
 {
@@ -173,7 +173,15 @@ The Board checks only registered rows with a mapping. It compares the expected U
 
 `↑` and `↓` count unique commits on each side of the current branch's configured `origin` upstream. `●` counts staged, unstaged, and untracked file entries, with renames counted once. A dash means a value is unknown. For example, when a fetch fails or the current branch has no `origin` upstream, the local changes count can still be available.
 
-A background pass checks the mapping on Board load and roughly every three minutes, one checkout at a time. Fetch uses existing noninteractive credentials and known SSH hosts. It can update Git objects and private `refs/fm-board/origin/*` refs. The Board never pulls, pushes, switches branches, or writes working files or the index.
+A background pass checks the mapping on Board load and roughly every three minutes, one checkout at a time. Each Git command has a time limit, so one stalled origin does not stop later checks. Fetch uses existing noninteractive credentials and known SSH hosts. It can update Git objects and one private ref, `refs/fm-board/upstream`. The Board never pulls, pushes, switches branches, or writes working files or the index.
+
+SSH host aliases and identities from your SSH config work as usual, and `GIT_SSH_COMMAND` is ignored. A working copy's effective `core.sshCommand` is supported only as `ssh` or `/usr/bin/ssh` with one or more `-i` identity files and optionally `-o IdentitiesOnly=yes`:
+
+```sh
+git config core.sshCommand "ssh -i ~/.ssh/example_work -o IdentitiesOnly=yes"
+```
+
+Each identity path must be absolute or start with `~/`, and may contain letters (A-Z), digits, and `_@+=:,./-`. The Board passes the accepted paths to `/usr/bin/ssh` as separate arguments and never runs the configured command. With any other `core.sshCommand`, including for a non-SSH origin, it does not fetch: `↑` and `↓` show a dash and the tooltip says `Unsupported core.sshCommand`. With a supported `core.sshCommand`, an SSH origin must use `user@host:path` or `ssh://user@host:port/path` without percent escapes or IPv6 brackets. The user and port are optional.
 
 ## Built from
 

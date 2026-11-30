@@ -258,11 +258,13 @@ test("the Projects row renders Git counts, distinguishes unknown values, and omi
     exec: async (command, args, opts) => {
       const success = (stdout = "") => ({ code: 0, stdout });
       if (command === "/bin/pwd") return success(`${opts.cwd}\n`);
+      if (args.includes("--git-common-dir")) return success("/fictional/git\n/fictional/git\n");
+      if (args.includes("config")) return success("core.repositoryformatversion\n0\0");
       if (args.includes("get-url")) return success(args.includes("/fictional/ledger") ? "wrong-origin\n" : `${origin}\n`);
       if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0? new.txt\0`);
       if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\n");
       if (args.includes("--is-shallow-repository")) return success("false\n");
-      if (args.includes("fetch")) return success();
+      if (args.includes("fetch")) return success(`= ${commit} ${commit} refs/fm-board/upstream\n`);
       if (args.includes("rev-list")) return success("2\t0\n");
       return { code: 1, stdout: "", stderr: "" };
     },
@@ -284,6 +286,62 @@ test("the Projects row renders Git counts, distinguishes unknown values, and omi
   resize({ width: 360 }, { notify() {} });
   b.redraw();
   verify();
+});
+
+test("A hung Git check ends on its deadline, and an empty registry read uses no interval", async () => {
+  const origin = "https://code.example.invalid/maple-workshop.git";
+  const commit = "a".repeat(40);
+  const releases = [];
+  let fetchHangs = true;
+  const b = await board({
+    ui: { bottomTab: "projects" },
+    gitMapping: {
+      "maple-workshop": { origin, path: "/fictional/workshop" },
+      "orchard-atlas": { origin, path: "/fictional/atlas" },
+    },
+    exec: async (command, args, opts) => {
+      const success = (stdout = "") => ({ code: 0, stdout });
+      if (command === "/bin/pwd") return success(`${opts.cwd}\n`);
+      if (args.includes("--git-common-dir")) return success("/fictional/git\n/fictional/git\n");
+      if (args.includes("config")) return success("core.repositoryformatversion\n0\0");
+      if (args.includes("get-url")) return success(`${origin}\n`);
+      if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0`);
+      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\n");
+      if (args.includes("--is-shallow-repository")) return success("false\n");
+      if (args.includes("fetch")) {
+        const fetched = success(`= ${commit} ${commit} refs/fm-board/upstream\n`);
+        // Settles only when released, as when ssh holds the output of a stopped fetch open.
+        if (fetchHangs && args.includes("/fictional/workshop")) return new Promise((resolve) => releases.push(() => resolve(fetched)));
+        return fetched;
+      }
+      if (args.includes("rev-list")) return success("0\t0\n");
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  const until = async (done) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 0)); assert.ok(done()); };
+  await until(() => releases.length === 1);
+  b.timers.findLast(({ ms }) => ms > 10000 && ms < 15000).fn();
+  await b.settle();
+  b.redraw();
+  assert.equal(b.text("project-git-maple-workshop"), "↑– ↓– ●0");
+  assert.equal(b.text("project-git-orchard-atlas"), "↑0 ↓0 ●0");
+  releases[0]();
+  await b.settle();
+  b.redraw();
+  assert.equal(b.text("project-git-maple-workshop"), "↑– ↓– ●0", "a late result changes nothing");
+
+  // A due pass that meets an empty registry read waits for the next good read.
+  fetchHangs = false;
+  b.view.projectGitStarted = -Infinity;
+  b.registry.projects = [];
+  await b.reload();
+  assert.equal(b.view.projectGitStarted, -Infinity);
+  b.registry.projects = ["maple-workshop", "orchard-atlas"];
+  await b.reload();
+  await b.settle();
+  b.redraw();
+  assert.equal(b.text("project-git-maple-workshop"), "↑0 ↓0 ●0");
+  assert.equal(b.text("project-git-orchard-atlas"), "↑0 ↓0 ●0");
 });
 
 // Arrays the Board builds belong to its own context; these copy them so they compare as plain arrays.

@@ -9,7 +9,8 @@ import { readProjectGit } from "../mods/fm-board/project-git.js";
 
 const runFile = promisify(execFile);
 
-test("Projects reads only mapped checkouts and refreshes real upstream divergence without changing branches or files", async (t) => {
+// Fictional repositories with one commit on main: a bare origin, a clone that pushes to it, and an empty Firstmate home.
+async function fixture(t) {
   const tmp = await mkdtemp(join(tmpdir(), "board-project-git-"));
   t.after(() => rm(tmp, { recursive: true, force: true }));
   const root = await realpath(tmp);
@@ -24,15 +25,28 @@ test("Projects reads only mapped checkouts and refreshes real upstream divergenc
   await mkdir(join(home, "projects"));
   const remote = join(root, "woodland.git");
   const seed = join(root, "seed");
-  const working = join(root, "working copy");
-  const firstmateCopy = join(home, "projects", "woodland");
-  const alias = join(root, "alias to firstmate copy");
   await git("init", "--bare", "--initial-branch=main", remote);
   await git("clone", remote, seed);
   await writeFile(join(seed, "old name"), "original\n");
   await git("-C", seed, "add", "old name");
   await git("-C", seed, "commit", "-m", "Initial");
   await git("-C", seed, "push", "-u", "origin", "main");
+  const exec = async (command, args, { timeout, cwd } = {}) => {
+    try { return { code: 0, ...(await runFile(command, args, { timeout, cwd, env })) }; }
+    catch (error) { return { code: error.code, stdout: error.stdout, stderr: error.stderr }; }
+  };
+  const read = async (mapping, run = exec, projectRoot = undefined) => {
+    await writeFile(join(home, "config", "board-project-git.json"), JSON.stringify(mapping));
+    return readProjectGit(run, (path) => readFile(path, "utf8"), home, Object.keys(mapping), projectRoot);
+  };
+  return { root, env, git, home, remote, seed, exec, read };
+}
+
+test("Projects reads only mapped checkouts and refreshes real upstream divergence without changing branches or files", async (t) => {
+  const { root, git, home, remote, seed, exec: run } = await fixture(t);
+  const working = join(root, "working copy");
+  const firstmateCopy = join(home, "projects", "woodland");
+  const alias = join(root, "alias to firstmate copy");
   await git("clone", remote, working);
   await git("clone", remote, firstmateCopy);
   await symlink(firstmateCopy, alias);
@@ -47,10 +61,9 @@ test("Projects reads only mapped checkouts and refreshes real upstream divergenc
   };
   await writeFile(join(home, "config", "board-project-git.json"), JSON.stringify(mapping));
   const calls = [];
-  const exec = async (command, args, { timeout, cwd } = {}) => {
-    calls.push([command, args, cwd]);
-    try { return { code: 0, ...(await runFile(command, args, { timeout, cwd, env })) }; }
-    catch (error) { return { code: error.code, stdout: error.stdout, stderr: error.stderr }; }
+  const exec = (command, args, options) => {
+    calls.push([command, args, options?.cwd]);
+    return run(command, args, options);
   };
   const projects = ["woodland", "mismatch", "internal", "nested", "unmapped"];
   const read = () => readProjectGit(exec, (path) => readFile(path, "utf8"), home, projects);
@@ -100,4 +113,162 @@ test("Projects reads only mapped checkouts and refreshes real upstream divergenc
   await rename(remote, join(root, "offline.git"));
   const offline = (await read()).get("woodland");
   assert.deepEqual(offline, { ahead: null, behind: null, dirty: 2, detail: "Origin fetch failed" });
+});
+
+test("A working copy whose Git storage is inside Firstmate's projects is neither fetched nor given a Board ref", async (t) => {
+  const { root, git, home, remote, exec, read } = await fixture(t);
+  const storage = join(home, "projects", "woodland storage");
+  const separate = join(root, "separate");
+  await git("clone", `--separate-git-dir=${storage}`, remote, separate);
+  const firstmateCopy = join(home, "projects", "woodland");
+  const linked = join(root, "linked");
+  await git("clone", remote, firstmateCopy);
+  await git("-C", firstmateCopy, "worktree", "add", "--track", "-b", "linked", linked, "origin/main");
+  const symlinked = join(root, "symlinked");
+  await mkdir(symlinked);
+  await symlink(join(firstmateCopy, ".git"), join(symlinked, ".git"));
+  const missing = join(root, "missing");
+  await mkdir(missing);
+  await writeFile(join(missing, ".git"), `gitdir: ${join(root, "gone")}\n`);
+  // A linked worktree whose Git directory is elsewhere, but whose common directory is Firstmate's.
+  const common = join(root, "common");
+  const commonStorage = join(root, "common storage");
+  await mkdir(common);
+  await rename(join(firstmateCopy, ".git", "worktrees", "linked"), commonStorage);
+  await writeFile(join(commonStorage, "commondir"), `${join(firstmateCopy, ".git")}\n`);
+  await writeFile(join(common, ".git"), `gitdir: ${commonStorage}\n`);
+  await git("-C", firstmateCopy, "worktree", "add", "--track", "-b", "other", join(root, "other"), "origin/main");
+  const gitCalls = [];
+  const run = (command, args, options) => {
+    if (args.includes("git")) gitCalls.push(args);
+    return exec(command, args, options);
+  };
+  const paths = { separate, symlinked, common, other: join(root, "other"), missing };
+  const mapping = Object.fromEntries(Object.entries(paths).map(([name, path]) => [name, { origin: remote, path }]));
+  assert.equal(await git("-C", common, "remote", "get-url", "origin"), remote);
+  const unavailable = { ahead: null, behind: null, dirty: null };
+  const result = await read(mapping, run);
+  for (const name of ["separate", "symlinked", "common", "other"]) {
+    assert.deepEqual(result.get(name), { ...unavailable, detail: "Mapping points to a Firstmate clone" }, name);
+  }
+  assert.deepEqual(result.get("missing"), { ...unavailable, detail: "Git storage unavailable" });
+  assert.ok(gitCalls.every((args) => !args.includes("status") && !args.includes("fetch")));
+  for (const directory of [storage, join(firstmateCopy, ".git")]) {
+    assert.equal(await git("--git-dir", directory, "for-each-ref", "refs/fm-board"), "");
+  }
+
+  const outside = join(root, "outside");
+  await git("clone", remote, outside);
+  const unresolved = await read({ outside: { origin: remote, path: outside } }, run, join(root, "no projects"));
+  assert.deepEqual(unresolved.get("outside"), { ...unavailable, detail: "Firstmate projects folder unavailable" });
+  assert.equal(await git("-C", outside, "for-each-ref", "refs/fm-board"), "");
+});
+
+test("Replacing upstream branch names in either direction keeps counts and leaves one private ref", async (t) => {
+  const { root, git, remote, seed, read } = await fixture(t);
+  const working = join(root, "working");
+  await git("clone", remote, working);
+  const mapping = { woodland: { origin: remote, path: working } };
+  let previous;
+  for (const name of ["release", "release/1.0", "release"]) {
+    if (previous) await git("-C", seed, "push", "origin", "--delete", previous);
+    await git("-C", seed, "push", "origin", `main:refs/heads/${name}`);
+    await git("-C", working, "fetch", "--prune");
+    await git("-C", working, "branch", `--set-upstream-to=origin/${name}`);
+    assert.deepEqual((await read(mapping)).get("woodland"), { ahead: 0, behind: 0, dirty: 0 }, name);
+    previous = name;
+  }
+  assert.equal(await git("-C", working, "for-each-ref", "--format=%(refname)", "refs/fm-board"), "refs/fm-board/upstream");
+});
+
+test("A count uses the commit its own fetch read when another Board moves the private ref", async (t) => {
+  const { root, git, remote, seed, exec, read } = await fixture(t);
+  const working = join(root, "working");
+  await git("clone", remote, working);
+  await git("-C", seed, "commit", "--allow-empty", "-m", "Only in origin");
+  await git("-C", seed, "push");
+  const run = async (command, args, options) => {
+    const result = await exec(command, args, options);
+    if (args.includes("fetch")) await git("-C", working, "update-ref", "refs/fm-board/upstream", "HEAD");
+    return result;
+  };
+  assert.deepEqual((await read({ woodland: { origin: remote, path: working } }, run)).get("woodland"), { ahead: 0, behind: 1, dirty: 0 });
+});
+
+test("core.sshCommand reaches SSH only as accepted identity arguments", async (t) => {
+  const { root, env, git, remote, seed, exec, read } = await fixture(t);
+  const working = join(root, "working");
+  await git("clone", remote, working);
+  await git("-C", seed, "commit", "--allow-empty", "-m", "Only in origin");
+  await git("-C", seed, "push");
+  const origin = "git@code.example.invalid:woodland/it's here.git";
+  const setOrigin = (url) => git("-C", working, "remote", "set-url", "origin", url);
+  await setOrigin(origin);
+  // Stands in for the SSH program: records its arguments, then serves the fictional origin.
+  const log = join(root, "ssh.log");
+  const ssh = join(root, "fake-ssh");
+  await writeFile(ssh, `#!/bin/sh\nprintf '%s\\0' "$@" > '${log}'\nexec git upload-pack '${remote}'\n`, { mode: 0o755 });
+  env.GIT_SSH_COMMAND = `touch ${join(root, "inherited")}; false`;
+  let fetches = 0;
+  const run = (command, args, options) => {
+    if (args.includes("fetch")) {
+      fetches++;
+      const replaced = args.map((arg) => arg.replace("ext::/usr/bin/ssh ", `ext::${ssh} `)
+        .replace("GIT_SSH_COMMAND=ssh ", `GIT_SSH_COMMAND=${ssh} `));
+      assert.notDeepEqual(replaced, args, "the fetch names the SSH program");
+      return exec(command, replaced, options);
+    }
+    return exec(command, args, options);
+  };
+  const check = async (url = origin) => (await read({ woodland: { origin: url, path: working } }, run)).get("woodland");
+  const sshArgs = async () => (await readFile(log, "utf8")).split("\0").slice(0, -1);
+  const noninteractive = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"];
+  const counted = { ahead: 0, behind: 1, dirty: 0 };
+
+  assert.deepEqual(await check(), counted);
+  const unchanged = await sshArgs();
+  assert.deepEqual(unchanged.slice(0, 4), noninteractive);
+  assert.ok(!unchanged.includes("-i"));
+  assert.deepEqual(unchanged.slice(-2), ["git@code.example.invalid", "git-upload-pack 'woodland/it'\\''s here.git'"]);
+
+  const command = "git-upload-pack 'woodland/it'\\''s here.git'";
+  for (const [value, identity] of [
+    ["ssh -i ~/.ssh/example_work", ["-i", join(root, ".ssh/example_work")]],
+    ["/usr/bin/ssh -i /fictional/one -o IdentitiesOnly=yes -i /fictional/two",
+      ["-i", "/fictional/one", "-o", "IdentitiesOnly=yes", "-i", "/fictional/two"]],
+  ]) {
+    await rm(log);
+    await git("-C", working, "config", "core.sshCommand", value);
+    assert.deepEqual(await check(), counted, value);
+    assert.deepEqual(await sshArgs(), [...noninteractive, ...identity, "git@code.example.invalid", command]);
+  }
+  const spacedHome = join(root, "home with space");
+  await mkdir(spacedHome);
+  await git("-C", working, "config", "core.sshCommand", "ssh -i ~/key");
+  env.HOME = spacedHome;
+  const url = "ssh://git@code.example.invalid:2222/~woodland/app.git";
+  await setOrigin(url);
+  assert.deepEqual(await check(url), counted);
+  assert.deepEqual(await sshArgs(), [...noninteractive, "-i", `${spacedHome}/key`, "-p", "2222",
+    "git@code.example.invalid", "git-upload-pack '~woodland/app.git'"]);
+  env.HOME = root;
+
+  await rm(log);
+  fetches = 0;
+  const withheld = { ahead: null, behind: null, dirty: 0 };
+  const marker = join(root, "evaluated");
+  for (const value of [
+    "", "ssh", "ssh -o IdentitiesOnly=yes", "ssh -i", "ssh -i relative", "ssh -i -v", "ssh -i ~other/key", "ssh -i /a -v",
+    "ssh -i /a -o ProxyCommand=x", "ssh -i /a -o IdentitiesOnly=no", "ssh -F /a -i /b", "ssh -i /a -i", "ssh -i '/a'",
+    'ssh -i "/a"', "ssh -i /a\\ b", "ssh -i $HOME/key", "ssh -i /%d/key", `ssh -i $(touch${"$"}{IFS}${marker})`,
+    `ssh -i /a;touch ${marker}`, `ssh -i /a\ntouch ${marker}`, `touch ${marker} -i /a`, "/opt/ssh -i /a", "env ssh -i /a",
+  ]) {
+    await git("-C", working, "config", "core.sshCommand", value);
+    assert.deepEqual(await check(url), { ...withheld, detail: "Unsupported core.sshCommand" }, JSON.stringify(value));
+  }
+  await git("-C", working, "config", "core.sshCommand", "ssh -i /fictional/one");
+  await git("-C", working, "config", "url.ext::/fictional/other.insteadOf", "ext::/usr/bin/ssh");
+  assert.deepEqual(await check(url), { ...withheld, detail: "Origin URL rewrite unsupported" });
+  assert.equal(fetches, 0);
+  for (const path of [log, marker, join(root, "inherited")]) await assert.rejects(readFile(path), { code: "ENOENT" });
 });

@@ -1,6 +1,8 @@
 const GIT_TIMEOUT_MS = 3000;
 const FETCH_TIMEOUT_MS = 10000;
 const EMPTY_COUNTS = { ahead: null, behind: null, dirty: null };
+const FETCHED_REF = "refs/fm-board/upstream";
+const SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"];
 
 // Keep Git rooted at the chosen checkout even if Herdr was started from a worktree.
 const GIT_ENV = [
@@ -9,7 +11,7 @@ const GIT_ENV = [
   "-u", "GIT_CONFIG", "-u", "GIT_CONFIG_PARAMETERS", "-u", "GIT_QUARANTINE_PATH",
   "GIT_CONFIG_COUNT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1",
   "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/false",
-  "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+  `GIT_SSH_COMMAND=ssh ${SSH_OPTIONS.join(" ")}`,
   "GIT_ALLOW_PROTOCOL=file:git:http:https:ssh",
 ];
 
@@ -23,6 +25,44 @@ async function physicalPath(exec, path) {
   return output?.replace(/\r?\n$/, "") ?? null;
 }
 
+function isInside(roots, directory) {
+  return [...roots].some((root) => root && (directory === root || directory.startsWith(`${root}/`)));
+}
+
+// Accepts only identity files and IdentitiesOnly=yes. Anything else returns null.
+async function sshIdentityArgs(exec, value) {
+  const [program, ...words] = value.split(/[ \t]+/);
+  if (program !== "ssh" && program !== "/usr/bin/ssh") return null;
+  const args = [];
+  for (let i = 0; i < words.length; i += 2) {
+    let setting = words[i + 1] ?? "";
+    if (words[i] === "-i" && /^~?\/[A-Za-z0-9_@+=:,./-]+$/.test(setting)) {
+      if (setting.startsWith("~")) {
+        const userHome = (await checkedOutput(exec, "/usr/bin/printenv", ["HOME"], { timeout: GIT_TIMEOUT_MS }))?.replace(/\r?\n$/, "");
+        // ssh would expand % and $ inside an identity path.
+        if (!userHome || !/^\/[^%$\r\n]*$/.test(userHome)) return null;
+        setting = userHome + setting.slice(1);
+      }
+    } else if (words[i] !== "-o" || setting !== "IdentitiesOnly=yes") return null;
+    args.push(words[i], setting);
+  }
+  return args.includes("-i") ? args : null;
+}
+
+// Git runs GIT_SSH_COMMAND and core.sshCommand through a shell. Its ext transport
+// instead starts a program from an argument list, so a chosen identity goes through that.
+function sshTransport(origin, identityArgs) {
+  const target = /^(?:ssh|git\+ssh|ssh\+git):\/\/((?:\w[\w.+-]*@)?\w[\w.-]*)(?::(\d+))?(\/[^%]+)$/.exec(origin);
+  const short = /^((?:\w[\w.+-]*@)?\w[\w.-]*):(?!\/\/)([^-].*)$/.exec(origin);
+  if (!target && !short) return null;
+  const destination = target ? target[1] : short[1];
+  const path = target ? target[3].replace(/^\/~/, "~") : short[2];
+  const port = target?.[2] ? ["-p", target[2]] : [];
+  const args = ["/usr/bin/ssh", ...SSH_OPTIONS, ...identityArgs, ...port, destination,
+    `git-upload-pack '${path.replace(/['!]/g, "'\\$&'")}'`];
+  return `ext::${args.map((arg) => arg.replace(/[% ]/g, "%$&")).join(" ")}`;
+}
+
 function dirtyFiles(records) {
   let count = 0;
   for (let i = 0; i < records.length; i++) {
@@ -33,12 +73,21 @@ function dirtyFiles(records) {
   return count;
 }
 
-async function checkWorkingCopy(exec, path, expectedOrigin) {
-  const git = (args, timeout = GIT_TIMEOUT_MS) => checkedOutput(exec, "/usr/bin/env", [
-    ...GIT_ENV, "git", "-C", path, "--git-dir=.git", "--work-tree=.",
+async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
+  const git = (args, timeout = GIT_TIMEOUT_MS, env = []) => checkedOutput(exec, "/usr/bin/env", [
+    ...GIT_ENV, ...env, "git", "-C", path, "--git-dir=.git", "--work-tree=.",
     "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
     "-c", "credential.interactive=false", ...args,
   ], { timeout });
+
+  const storage = (await git(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]))
+    ?.replace(/\r?\n$/, "").split("\n");
+  if (storage?.length !== 2) return { ...EMPTY_COUNTS, detail: "Git storage unavailable" };
+  for (const directory of storage) {
+    const resolved = await physicalPath(exec, directory);
+    if (!resolved) return { ...EMPTY_COUNTS, detail: "Git storage unavailable" };
+    if (isInside(cloneRoots, resolved)) return { ...EMPTY_COUNTS, detail: "Mapping points to a Firstmate clone" };
+  }
 
   const origin = await git(["remote", "get-url", "--all", "origin"]);
   if (origin?.replace(/\r?\n$/, "") !== expectedOrigin) {
@@ -64,15 +113,36 @@ async function checkWorkingCopy(exec, path, expectedOrigin) {
     return { ...local, detail: "Complete commit history unavailable" };
   }
 
+  // Repository format is always set, so an empty or failed read never looks like an unset SSH command.
+  const settings = await git(["config", "--null", "--get-regexp", "^core\\.(repositoryformatversion|sshcommand)$"]);
+  if (!settings) return { ...local, detail: "SSH settings unavailable" };
+  const sshCommand = settings.split("\0").filter((line) => /^core\.sshcommand(?:\n|$)/.test(line)).at(-1);
+  let source = "origin", fetchEnv = [];
+  if (sshCommand !== undefined) {
+    const identityArgs = await sshIdentityArgs(exec, sshCommand.slice("core.sshcommand\n".length));
+    if (!identityArgs) return { ...local, detail: "Unsupported core.sshCommand" };
+    const transport = sshTransport(expectedOrigin, identityArgs);
+    // Without a transport the origin must not use SSH, which would pick another identity.
+    fetchEnv = [`GIT_ALLOW_PROTOCOL=${transport ? "ext" : "file:git:http:https"}`];
+    if (transport) {
+      source = transport;
+      // A configured URL rewrite must not replace the SSH program.
+      const resolved = await git(["ls-remote", "--get-url", "--", transport]);
+      if (resolved?.replace(/\r?\n$/, "") !== transport) return { ...local, detail: "Origin URL rewrite unsupported" };
+    }
+  }
+
   // Use a private ref and override configured refmaps. Even an unusual origin
   // refspec must not update local branches, tags, or the user's tracking refs.
-  const fetched = `refs/fm-board/origin/${upstreamRef.slice("refs/heads/".length)}`;
   const fetch = await git([
-    "fetch", "--refmap=", "--no-tags", "--no-prune", "--no-prune-tags", "--no-recurse-submodules",
+    "fetch", "--porcelain", "--verbose", "--refmap=", "--no-tags", "--no-prune", "--no-prune-tags", "--no-recurse-submodules",
     "--no-auto-maintenance", "--no-write-commit-graph", "--no-write-fetch-head",
-    "--upload-pack=git-upload-pack", "--", "origin", `+${upstreamRef}:${fetched}`,
-  ], FETCH_TIMEOUT_MS);
+    "--upload-pack=git-upload-pack", "--", source, `+${upstreamRef}:${FETCHED_REF}`,
+  ], FETCH_TIMEOUT_MS, fetchEnv);
   if (fetch === null) return { ...local, detail: "Origin fetch failed" };
+  // Compare the commit this fetch reported, as another Board or worktree can move the shared ref.
+  const fetched = fetch.split("\n").find((line) => line.endsWith(` ${FETCHED_REF}`))?.split(" ").at(-2);
+  if (!/^[\da-f]{40}(?:[\da-f]{24})?$/.test(fetched ?? "")) return { ...local, detail: "Upstream comparison unavailable" };
   const counts = (await git(["rev-list", "--left-right", "--count", `${head}...${fetched}`, "--"]))?.trim().match(/^(\d+)\s+(\d+)$/);
   if (!counts) return { ...local, detail: "Upstream comparison unavailable" };
   return { ahead: Number(counts[1]), behind: Number(counts[2]), dirty: local.dirty };
@@ -89,7 +159,12 @@ export async function readProjectGit(exec, readTextFile, home, names, projectRoo
   const mapped = names.filter((name) => Object.hasOwn(mapping, name));
   if (!mapped.length) return result;
   const cloneRoots = new Set([projectRoot, `${home}/projects`]);
-  for (const root of [...cloneRoots]) cloneRoots.add(await physicalPath(exec, root));
+  const resolvedProjectRoot = await physicalPath(exec, projectRoot);
+  if (!resolvedProjectRoot) {
+    for (const name of mapped) result.set(name, { ...EMPTY_COUNTS, detail: "Firstmate projects folder unavailable" });
+    return result;
+  }
+  cloneRoots.add(resolvedProjectRoot).add(await physicalPath(exec, `${home}/projects`));
 
   // One checkout at a time so a slow origin never starts a batch of network jobs.
   for (const name of mapped) {
@@ -101,9 +176,9 @@ export async function readProjectGit(exec, readTextFile, home, names, projectRoo
     }
     const directory = await physicalPath(exec, path);
     if (!directory) result.set(name, { ...EMPTY_COUNTS, detail: "Working copy unavailable" });
-    else if ([...cloneRoots].some((root) => root && (directory === root || directory.startsWith(`${root}/`)))) {
+    else if (isInside(cloneRoots, directory)) {
       result.set(name, { ...EMPTY_COUNTS, detail: "Mapping points to a Firstmate clone" });
-    } else result.set(name, await checkWorkingCopy(exec, directory, origin));
+    } else result.set(name, await checkWorkingCopy(exec, directory, origin, cloneRoots));
   }
   return result;
 }

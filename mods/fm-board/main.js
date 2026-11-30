@@ -21,6 +21,9 @@ const LARGEST_TEXT_PX = 12;
 const GROW_FULL_PX = 1600;
 const REFRESH_FALLBACK_MS = 30000;
 const PROJECT_GIT_REFRESH_MS = 180000;
+// exec settles only once the program's output closes, so a child such as ssh can hold it open
+// past its timeout. A Git check gives up this long after the timeout and drops the late result.
+const PROJECT_GIT_EXEC_GRACE_MS = 2000;
 const REFRESH_TIMEOUT_MS = 15000;
 const FM_EXEC_TIMEOUT_MS = 10000;
 const CORE_STATUS_TIMEOUT_MS = 3000;
@@ -1622,9 +1625,11 @@ export default class FmBoard extends View {
         const projects = parseRegistry(await readTextFile(`${home()}/data/projects.md`));
         if (!isCurrent()) return;
         this.projects = projects;
-        this.refreshProjectGit(cx, snapshot.roots?.projects);
         // An empty registry is more likely a bad read than every project removed, so it frees nothing.
-        if (this.projects.length) this.updateColors([], new Set(this.projectNames()));
+        if (this.projects.length) {
+          this.refreshProjectGit(cx, snapshot.roots?.projects);
+          this.updateColors([], new Set(this.projectNames()));
+        }
         const inbox = await this.loadInbox(isCurrent);
         if (!isCurrent()) return;
         if (inbox.requests !== undefined) this.requests = inbox.requests;
@@ -1652,7 +1657,11 @@ export default class FmBoard extends View {
     const names = this.projects.map((project) => project.name);
     // Keep network work outside the 15-second Board refresh deadline.
     cx.spawn(async (cx) => {
-      try { this.projectGit = await readProjectGit(exec, readTextFile, home(), names, projectRoot); }
+      const boundedExec = (command, args, options) => new Promise((resolve, reject) => {
+        const timer = cx.timer.after(options.timeout + PROJECT_GIT_EXEC_GRACE_MS, () => reject(new Error("Git check timed out")));
+        exec(command, args, options).then(resolve, reject).finally(() => timer?.cancel?.());
+      });
+      try { this.projectGit = await readProjectGit(boundedExec, readTextFile, home(), names, projectRoot); }
       catch { this.projectGit = new Map(); }
       finally { this.projectGitLoading = false; cx.notify(); }
     });

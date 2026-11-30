@@ -46,7 +46,9 @@ Pressing `Cmd+K` again closes the popup.
 - Numbers are navigation only: drafting a preset option or multiline free-text reply routes strictly by stable task identity (`[Board answer] <task-ids>: ... `) into the verified live Firstmate terminal input without pressing Enter or merging PRs.
 - Distinguishes a drafted reply (`Drafted · waiting`) from an authoritatively recorded one. `Recorded` needs a fresh `fm-fleet-snapshot.v1` refresh in which every covered task carries a new `fm-captain-hold` resolution of that same hold, with `Resolution mode: answered` or `released` and the drafted reply as its text. A vanished row, a different answer, a reconciliation close, a deferred, re-held, or reworded hold, or a changed task body shows `Unconfirmed`; a failed refresh keeps the last status with a note that it is unconfirmed.
 - A re-held or reworded hold, or a topic whose tasks changed, opens as a fresh decision without the earlier choice, text, or status. Reply state lasts only while the popup is open.
-- `Esc` and `×` wait while a draft is being pasted and the clipboard restored. Clicking beside the popup, `Cmd+K`, or quitting can still close it then, which may leave the draft on the clipboard.
+- Each hold takes one draft while the popup is open, because pasting only adds to Firstmate's input: change or delete the draft there. `Refresh` (or `r`) checks whether it was recorded, and a failed draft or clipboard cleanup stays on screen in every view until the next draft.
+- Herdr pastes only into the focused pane, so drafting first focuses Firstmate's terminal and takes the keyboard back at once; it pastes only while the popup holds the keyboard, so `Enter` and digits pressed after the paste stay in the popup. A key pressed in the fraction of a second before the popup has the keyboard back can still reach Firstmate's input, where the draft is not yet placed. Drafting is refused while a reply is being edited.
+- `Esc`, `×`, and navigation wait while a draft is being pasted and the clipboard restored. Clicking beside the popup, `Cmd+K`, or quitting can still close it then, which may leave the draft on the clipboard.
 
 ### Board focus and look
 

@@ -53,8 +53,7 @@ export default class FmDecisions extends View {
     this.lastRefresh = 0;
     this.generated = "";
     this.error = null;
-    /** @type {Map<string, { error?: string, notice?: string }>} */
-    this.messages = new Map();
+    this.draftError = "";
     this.drafting = false;
     this.pasting = false;
     /** @type {{ timer: any } | null} */
@@ -94,7 +93,6 @@ export default class FmDecisions extends View {
       if (this.syncingInput || !this.selectedKey) return;
       const draft = this.ensureDraftInput(this.selectedKey);
       draft.freeText = this.replyInput.value();
-      this.messages.delete(this.selectedKey);
       cx.notify();
     });
 
@@ -218,7 +216,7 @@ export default class FmDecisions extends View {
 
         // Keep cursor on a valid row in list view without altering selectedKey on detail view.
         if (this.items.length && !this.items.some((x) => x.holdKey === this.cursorKey)) {
-          this.cursorKey = this.items[0].holdKey;
+          this.moveCursor(this.items[0].holdKey);
         } else if (!this.items.length) {
           this.cursorKey = null;
         }
@@ -240,12 +238,20 @@ export default class FmDecisions extends View {
     });
   }
 
+  moveCursor(holdKey) {
+    this.cursorKey = holdKey;
+    const idx = this.items.findIndex((x) => x.holdKey === holdKey);
+    if (idx >= 0) this.listScroll.scroll_to_item(idx);
+  }
+
   openDetail(holdKey, cx) {
+    if (this.pasting) return;
     const item = this.items.find((x) => x.holdKey === holdKey);
     if (!item) return;
     this.selectedKey = holdKey;
     this.cursorKey = holdKey;
     this.view = "detail";
+    this.detailScroll.scroll_to_item(0);
     this.ensureDraftInput(holdKey, item);
     this.syncReplyInput(holdKey);
     this.handle.focus();
@@ -253,21 +259,19 @@ export default class FmDecisions extends View {
   }
 
   goBack(cx) {
+    if (this.pasting) return;
     this.replyInput.blur();
     this.editorFocused = false;
     this.view = "list";
-    this.messages.delete(this.selectedKey);
-    if (this.selectedKey && this.items.some((x) => x.holdKey === this.selectedKey)) {
-      this.cursorKey = this.selectedKey;
-    }
+    this.moveCursor(this.items.some((x) => x.holdKey === this.selectedKey) ? this.selectedKey : this.cursorKey);
     this.handle.focus();
     cx.notify();
   }
 
   selectChoice(holdKey, choice, cx) {
+    if (this.pasting) return;
     const draft = this.ensureDraftInput(holdKey);
     draft.choice = choice;
-    this.messages.delete(holdKey);
     if (choice === "free") {
       this.replyInput.focus();
     } else {
@@ -315,6 +319,8 @@ export default class FmDecisions extends View {
   }
 
   // Reuses the Board's clipboard-preserving draft paste into Firstmate without ever sending Enter.
+  // Unlike the Board, the popup takes the keyboard back before pasting: terminal.paste then uses the
+  // focused pane, and no key pressed after the paste can reach the draft in Firstmate's input.
   // Throws when nothing was inserted; returns the cleanup error, or "", once the draft is inserted.
   async pasteToFirstmate(terminal, line, cx) {
     this.pasting = true;
@@ -347,8 +353,11 @@ export default class FmDecisions extends View {
       if (types.some((x) => IMAGE_OR_FILE_CLIPBOARD_TYPE.test(x))) {
         throw new Error("Clipboard holds an image or file, so nothing was drafted. Paste it first, then try again.");
       }
+      if (this.editorFocused) throw new Error("A reply is being edited, so nothing was drafted. Finish it, then try again.");
       run("agent.focus", { terminal });
+      this.handle.focus();
       await new Promise((resolve) => cx.timer.after(100, () => resolve(null)));
+      this.handle.focus();
       if (focused()?.terminal !== terminal) throw new Error("Could not focus the Firstmate terminal");
       if ((await pasteboardCount()) !== count0) throw new Error("Clipboard changed while drafting; try again");
       const previous = await clip(
@@ -367,6 +376,7 @@ export default class FmDecisions extends View {
       written = true;
       writtenCount = await pasteboardCount().catch(() => null);
       if (focused()?.terminal !== terminal) throw new Error("Firstmate terminal focus changed; try again");
+      if (!this.handle.is_focused()) throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
       run("terminal.paste");
       inserted = true;
       await new Promise((resolve) => cx.timer.after(300, () => resolve(null)));
@@ -387,13 +397,14 @@ export default class FmDecisions extends View {
         cleanupError = e instanceof Error ? e.message : String(e);
       } finally {
         this.pasting = false;
+        if (!this.closed && !this.editorFocused) this.handle.focus();
       }
     }
     return cleanupError;
   }
 
   draftReply(item, cx) {
-    if (this.drafting) return;
+    if (this.drafting || this.trackedDrafts.has(item.holdKey)) return;
     // Captured before the async paste so a reorder or navigation during it cannot misroute.
     const { holdKey, taskIds, members, title } = item;
     const draft = this.ensureDraftInput(holdKey, item);
@@ -403,13 +414,16 @@ export default class FmDecisions extends View {
       freeText: draft.freeText,
     });
     if (!formatted.ok) {
-      this.messages.set(holdKey, { error: formatted.error });
+      this.draftError = formatted.error;
       cx.notify();
       return;
     }
 
     this.drafting = true;
-    this.messages.set(holdKey, { notice: "Drafting reply in Firstmate input…" });
+    this.draftError = "";
+    this.replyInput.blur();
+    this.editorFocused = false;
+    this.handle.focus();
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -431,29 +445,18 @@ export default class FmDecisions extends View {
           multilineFlattened: formatted.multilineFlattened,
           status: "drafted",
           statusNote: "Drafted in Firstmate input — review and press Enter there to send",
-          editing: false,
         });
-        this.messages.set(holdKey, cleanupError
-          ? { error: `Draft placed in Firstmate input (not yet recorded), but cleanup failed: ${cleanupError}` }
-          : { notice: "Draft placed in Firstmate input (not yet recorded)" });
-        if (this.view === "detail" && this.selectedKey === holdKey) {
-          this.replyInput.blur();
-          this.editorFocused = false;
-          this.handle.focus();
+        if (cleanupError) {
+          this.draftError = `${taskIds.join(", ")}: draft placed in Firstmate input, but cleanup failed: ${cleanupError}`;
         }
       } catch (e) {
         if (this.closed) return;
-        this.messages.set(holdKey, { error: e instanceof Error ? e.message : String(e) });
+        this.draftError = `${taskIds.join(", ")}: ${e instanceof Error ? e.message : String(e)}`;
       } finally {
         this.drafting = false;
         if (!this.closed) cx.notify();
       }
     });
-  }
-
-  dismissRecent(holdKey, cx) {
-    this.trackedDrafts.delete(holdKey);
-    cx.notify();
   }
 
   onKeyDown(e, cx) {
@@ -470,7 +473,7 @@ export default class FmDecisions extends View {
     } else if (res.action === "open-detail") {
       this.openDetail(res.key, cx);
     } else if (res.action === "move-cursor") {
-      this.cursorKey = res.key;
+      this.moveCursor(res.key);
       cx.notify();
     } else if (res.action === "back") {
       this.goBack(cx);
@@ -653,28 +656,18 @@ export default class FmDecisions extends View {
       );
   }
 
-  renderErrorBanner(t) {
-    if (!this.error) return null;
-    return h_flex()
-      .id("decisions-error-banner")
+  renderErrorBanner(id, text, t) {
+    return div()
+      .id(id)
       .flex_none()
       .px(18)
       .py(8)
-      .gap(8)
-      .items_center()
-      .justify_between()
       .bg(t.ansi1 + "14")
       .border_b(1)
       .border_color(t.ansi1 + "44")
-      .child(
-        div()
-          .flex_1()
-          .min_w(0)
-          .text_size(11.5)
-          .text_color(t.ansi1)
-          .child(`Refresh failed: ${this.error}. Showing last known holds; reply recording is unconfirmed.`),
-      )
-      .child(this.button("decisions-retry", "Retry", t, (cx) => this.refresh(cx, { force: true })));
+      .text_size(11.5)
+      .text_color(t.ansi1)
+      .child(text);
   }
 
   renderDraftStatusPill(id, tracked, t) {
@@ -872,38 +865,18 @@ export default class FmDecisions extends View {
             .border_color(d.status === "recorded" ? t.ansi2 + "55" : d.status === "unconfirmed" ? t.border : t.working + "55")
             .child(
               h_flex()
-                .gap(8)
+                .gap(6)
                 .items_center()
-                .justify_between()
-                .child(
-                  h_flex()
-                    .gap(6)
-                    .items_center()
-                    .min_w(0)
-                    .child(this.renderDraftStatusPill(`recent-pill-${d.holdKey}`, d, t))
-                    .child(
-                      div()
-                        .min_w(0)
-                        .truncate()
-                        .text_size(12.5)
-                        .font_semibold()
-                        .text_color(t.foreground)
-                        .child(d.title || d.taskIds.join(", ")),
-                    ),
-                )
+                .min_w(0)
+                .child(this.renderDraftStatusPill(`recent-pill-${d.holdKey}`, d, t))
                 .child(
                   div()
-                    .id(`recent-dismiss-${d.holdKey}`)
-                    .flex_none()
-                    .px(6)
-                    .py(2)
-                    .rounded(4)
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .on_click((_e, cx) => this.dismissRecent(d.holdKey, cx))
-                    .child("Dismiss"),
+                    .min_w(0)
+                    .truncate()
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(d.title || d.taskIds.join(", ")),
                 ),
             )
             .child(
@@ -982,7 +955,7 @@ export default class FmDecisions extends View {
             div()
               .text_size(12.5)
               .text_color(t.muted)
-              .child("No backlog snapshot has loaded yet. Resolve the refresh error above and click Retry."),
+              .child("No backlog snapshot has loaded yet. Resolve the refresh error above and click Refresh."),
           ),
       );
     } else if (!this.items.length) {
@@ -1038,7 +1011,7 @@ export default class FmDecisions extends View {
     return v_flex().id("decisions-list-view").flex_1().min_h(0).child(body).child(footer);
   }
 
-  renderDetailReceipt(tracked, item, t) {
+  renderDetailReceipt(tracked, t) {
     const isRecorded = tracked.status === "recorded";
     const isUnconfirmed = tracked.status === "unconfirmed";
     const accent = isRecorded ? t.ansi2 : isUnconfirmed ? t.muted : t.working;
@@ -1103,23 +1076,6 @@ export default class FmDecisions extends View {
               .text_color(t.foreground)
               .child(isRecorded ? tracked.recordedText : tracked.displayReply),
           ),
-      )
-      .when(!isRecorded, (el) =>
-        el.child(
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(this.button("decision-check-status", "Check backlog status", t, (cx) => this.refresh(cx, { force: true })))
-            .when(Boolean(item), (row) =>
-              row.child(
-                this.button("decision-edit-redraft", "Edit & draft again", t, (cx) => {
-                  tracked.editing = true;
-                  this.syncReplyInput(item.holdKey);
-                  cx.notify();
-                }),
-              ),
-            ),
-        ),
       );
   }
 
@@ -1182,7 +1138,7 @@ export default class FmDecisions extends View {
       if (tracked) {
         missingBody
           .child(div().text_size(16).font_semibold().text_color(t.foreground).child(tracked.title || tracked.taskIds.join(", ")))
-          .child(this.renderDetailReceipt(tracked, null, t));
+          .child(this.renderDetailReceipt(tracked, t));
       } else {
         missingBody.child(
           v_flex()
@@ -1208,8 +1164,6 @@ export default class FmDecisions extends View {
 
     const draft = this.ensureDraftInput(item.holdKey, item);
     const options = item.decision?.options ?? [];
-    const message = this.messages.get(item.holdKey);
-    const showForm = !tracked || tracked.editing;
     const canDraft = !this.drafting && formatAnswerDraft(item.taskIds, {
       choice: draft.choice,
       options,
@@ -1368,11 +1322,9 @@ export default class FmDecisions extends View {
         ),
       );
 
-    if (tracked && !tracked.editing) {
-      sheet.child(this.renderDetailReceipt(tracked, item, t));
-    }
-
-    if (showForm) {
+    if (tracked) {
+      sheet.child(this.renderDetailReceipt(tracked, t));
+    } else {
       const formSection = v_flex()
         .id("decision-reply-section")
         .gap(8)
@@ -1517,44 +1469,20 @@ export default class FmDecisions extends View {
       .border_t(1)
       .border_color(t.border)
       .child(
-        v_flex()
+        div()
           .flex_1()
           .min_w(0)
-          .gap(2)
-          .when(Boolean(message?.error), (el) =>
-            el.child(div().id("decision-action-error").text_size(11.5).text_color(t.ansi1).child(message.error)),
-          )
-          .when(Boolean(message?.notice), (el) =>
-            el.child(div().id("decision-action-notice").text_size(11.5).text_color(t.muted).child(message.notice)),
-          )
-          .child(
-            div()
-              .font_family(DATA_FONT)
-              .text_size(10.5)
-              .text_color(t.dim)
-              .child(`Drafts [Board answer] for ${item.taskIds.join(", ")} · never presses Enter or merges`),
-          ),
+          .font_family(DATA_FONT)
+          .text_size(10.5)
+          .text_color(t.dim)
+          .child(`Drafts [Board answer] for ${item.taskIds.join(", ")} · never presses Enter or merges`),
       )
-      .when(showForm, (el) =>
+      .when(!tracked, (el) =>
         el.child(
-          h_flex()
-            .flex_none()
-            .gap(8)
-            .items_center()
-            .when(Boolean(tracked?.editing), (row) =>
-              row.child(
-                this.button("decision-cancel-edit", "Cancel", t, (cx) => {
-                  tracked.editing = false;
-                  cx.notify();
-                }),
-              ),
-            )
-            .child(
-              this.button("decision-draft-submit", this.drafting ? "Drafting…" : "Draft reply", t, (cx) => this.draftReply(item, cx), {
-                primary: true,
-                disabled: !canDraft,
-              }),
-            ),
+          this.button("decision-draft-submit", this.drafting ? "Drafting…" : "Draft reply", t, (cx) => this.draftReply(item, cx), {
+            primary: true,
+            disabled: !canDraft,
+          }),
         ),
       );
 
@@ -1571,7 +1499,6 @@ export default class FmDecisions extends View {
     const t = theme();
     const rawSize = Number(settings()?.font_size);
     const baseSize = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(15, Math.max(12, rawSize)) : 13;
-    const errorBanner = this.renderErrorBanner(t);
 
     return v_flex()
       .id("fm-decisions-root")
@@ -1583,7 +1510,14 @@ export default class FmDecisions extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
       .child(this.renderHeader(t))
-      .when(Boolean(errorBanner), (el) => el.child(errorBanner))
+      .when(Boolean(this.error), (el) =>
+        el.child(this.renderErrorBanner(
+          "decisions-error-banner",
+          `Refresh failed: ${this.error}. Showing last known holds; reply recording is unconfirmed.`,
+          t,
+        )),
+      )
+      .when(Boolean(this.draftError), (el) => el.child(this.renderErrorBanner("decision-action-error", this.draftError, t)))
       .child(this.view === "detail" ? this.renderDetailView(t) : this.renderListView(t));
   }
 }

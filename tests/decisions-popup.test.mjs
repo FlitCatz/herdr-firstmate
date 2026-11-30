@@ -93,7 +93,6 @@ function trackedFor(item, displayReply) {
     terminalLine: `[Board answer] ${item.taskIds.join(", ")}: ${displayReply} `,
     status: "drafted",
     statusNote: "",
-    editing: false,
   };
 }
 
@@ -479,6 +478,7 @@ async function mountDecisions({
   terminalId = "t-firstmate",
   clipboardTypes = "«class utf8», 18, string, 18",
   execHandler = null,
+  deferFocus = false,
 } = {}) {
   const stateMod = await import("../mods/fm-decisions/state.js");
   const source = (await readFile(new URL("mods/fm-decisions/main.js", repoRoot), "utf8"))
@@ -493,10 +493,18 @@ async function mountDecisions({
   const closedOverlays = [];
   const execCalls = [];
   const watches = [];
-  const focusedHandles = [];
-  let focusedTerminal = null;
+  // Herdr's focus: one surface holds the keyboard ("popup", "editor", or a terminal address), while
+  // focused() names the focused pane's terminal even when a popup holds the keyboard.
+  let keyboard = null;
+  let paneTerminal = "t-other";
+  const terminalKeys = [];
+  const setKeyboard = (to) => {
+    const left = keyboard;
+    keyboard = to;
+    if (left === "editor" && to !== "editor") textareaState.emit("blur");
+    if (to === "editor" && left !== "editor") textareaState.emit("focus");
+  };
   let textareaReleased = false;
-  let textareaFocused = false;
   let textareaVal = "";
   const textareaListeners = {};
 
@@ -518,8 +526,8 @@ async function mountDecisions({
     },
     focus_handle() {
       const h = {
-        focus() { focusedHandles.push(h); },
-        is_focused: () => focusedHandles.at(-1) === h,
+        focus() { setKeyboard("popup"); },
+        is_focused: () => keyboard === "popup",
         release: () => true,
       };
       return h;
@@ -533,8 +541,8 @@ async function mountDecisions({
     set_value(v) { textareaVal = String(v ?? ""); },
     set_auto_grow() {},
     set_soft_wrap() {},
-    focus() { textareaFocused = true; textareaState.emit("focus"); },
-    blur() { if (textareaFocused) { textareaFocused = false; textareaState.emit("blur"); } },
+    focus() { setKeyboard("editor"); },
+    blur() { if (keyboard === "editor") setKeyboard("popup"); },
     release() { textareaReleased = true; return true; },
   };
 
@@ -604,7 +612,7 @@ async function mountDecisions({
     div: makeElement,
     v_flex: makeElement,
     h_flex: makeElement,
-    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    ScrollHandle: { new: () => { const calls = []; return { calls, scroll_to_item: (i) => { calls.push(i); } }; } },
     TextareaState: { new: () => textareaState },
     Textarea: { new: makeElement },
     props: () => ({ home, overlay: overlayId }),
@@ -612,11 +620,19 @@ async function mountDecisions({
     layout: () => layoutObj,
     theme: () => theme,
     settings: () => ({ font_size: 14 }),
-    focused: () => (focusedTerminal ? { terminal: focusedTerminal } : null),
+    focused: () => ({ terminal: paneTerminal }),
     run: (name, args) => {
       commands.push({ name, args });
-      if (name === "agent.focus") focusedTerminal = args?.terminal ?? null;
-      if (name === "terminal.paste") pastedLines.push(clipboardContent);
+      if (name === "agent.focus") {
+        const take = () => { paneTerminal = args.terminal; setKeyboard(args.terminal); };
+        if (deferFocus) setImmediate(take);
+        else take();
+      }
+      // Pastes into the terminal holding the keyboard, else the focused pane.
+      if (name === "terminal.paste") {
+        assert.equal(["popup", "editor"].includes(keyboard) ? paneTerminal : keyboard, terminalId);
+        pastedLines.push(clipboardContent);
+      }
     },
     closeOverlay: (id) => { closedOverlays.push(id); },
     exec: defaultExec,
@@ -660,7 +676,14 @@ async function mountDecisions({
     render: () => collectDrawn(view.render()),
     recentPills: () => collectDrawn(view.render()).filter((x) => x.id?.startsWith("recent-pill-")).map((x) => x.text),
     clipboard: () => clipboardContent,
-    press: (key) => collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyDown({ key, modifiers: {} }, cx),
+    // Keys go to whichever surface holds the keyboard.
+    press: (key) => {
+      if (!["popup", "editor"].includes(keyboard)) { terminalKeys.push(key); return; }
+      collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyDown({ key, modifiers: {} }, cx);
+    },
+    terminalKeys,
+    keyboard: () => keyboard,
+    clickTerminal: () => setKeyboard(paneTerminal),
     byId: (id) => collectDrawn(view.render()).find((x) => x.id === id),
     textareaState,
     pastedLines,
@@ -937,7 +960,7 @@ test("FmDecisions resolves Firstmate home from layout() when opened via mod.open
   assert.deepEqual(none.execCalls, []);
 });
 
-test("FmDecisions supports free-text-only holds, edit-and-redraft, and authoritative release receipts", async () => {
+test("FmDecisions supports free-text-only holds, one draft per hold, and authoritative release receipts", async () => {
   const initialSnap = makeSnapshot([
     makeRecord({
       id: "hold-free-only",
@@ -978,10 +1001,9 @@ test("FmDecisions supports free-text-only holds, edit-and-redraft, and authorita
   await app.flush();
   assert.ok(app.byId("decision-receipt"));
 
-  // Edit & draft again restores editor with previous text.
-  app.byId("decision-edit-redraft").click({}, app.cx);
-  assert.ok(app.byId("decision-free-editor"));
-  assert.equal(app.textareaState.value(), "Use 15m TTL\nRoll out to staging first");
+  // The draft can only be appended to, so a drafted hold offers no second draft.
+  assert.equal(app.byId("decision-free-editor"), undefined);
+  assert.equal(app.byId("decision-draft-submit"), undefined);
 
   // Authoritative release receipt confirms as Recorded.
   app.byId("decisions-refresh").click({}, app.cx);
@@ -1078,10 +1100,10 @@ test("FmDecisions runs one draft at a time, stays open while pasting, and leaves
   await one.flush();
   assert.deepEqual(one.pastedLines, ["[Board answer] hold-1: A (Inline cell editor) "]);
   assert.equal(one.byId("detail-task-ids")?.text, "hold-2");
-  assert.equal(one.byId("decision-action-notice"), undefined);
+  assert.equal(one.byId("decision-action-error"), undefined);
   assert.equal(one.byId("decision-receipt"), undefined);
 
-  // Completion while typing for another hold leaves that editor focused.
+  // Navigation, choices, and closing wait until the clipboard is restored.
   const restore = gate('pbcopy < "$1"');
   const two = await mountDecisions({ snapshot: snap, execHandler: restore.handler });
   two.press("1");
@@ -1090,17 +1112,185 @@ test("FmDecisions runs one draft at a time, stays open while pasting, and leaves
   await two.flush();
   assert.equal(restore.reached, true);
   two.byId("decisions-close").click({}, two.cx);
-  two.press("escape");
-  assert.deepEqual(two.closedOverlays, []);
-  two.press("2");
+  two.byId("decision-back").click({}, two.cx);
   two.byId("decision-opt-free").click({}, two.cx);
-  two.typeFreeText("still typing");
+  for (const key of ["escape", "backspace", "2", "enter"]) two.press(key);
+  assert.deepEqual(two.closedOverlays, []);
+  assert.equal(two.byId("detail-task-ids")?.text, "hold-1");
+  assert.equal(two.byId("decision-free-editor"), undefined);
+  // An editor the user clicks into meanwhile keeps the keyboard.
+  two.textareaState.focus();
   restore.open();
   await two.flush();
-  assert.equal(two.view.editorFocused, true);
+  assert.equal(two.keyboard(), "editor");
   assert.equal(two.clipboard(), "original clipboard");
+  assert.deepEqual(two.terminalKeys, []);
   two.press("escape");
   assert.deepEqual(two.closedOverlays, ["overlay-decisions-1"]);
+});
+
+const twoHolds = () => makeSnapshot([
+  makeRecord({ id: "hold-1", hold_set: "2026-11-11T01:00:00Z" }),
+  makeRecord({ id: "hold-2", hold_set: "2026-11-11T02:00:00Z" }),
+]);
+
+function startDraft(app) {
+  app.press("1");
+  app.byId("decision-opt-A").click({}, app.cx);
+  app.byId("decision-draft-submit").click({}, app.cx);
+}
+
+test("keys pressed after a draft lands stay in the popup, also after navigating away during it", async () => {
+  for (const deferFocus of [false, true]) {
+    const stay = await mountDecisions({ snapshot: twoHolds(), deferFocus });
+    startDraft(stay);
+    await stay.flush();
+    assert.equal(stay.pastedLines.length, 1);
+    stay.press("enter");
+    stay.press("2");
+    assert.equal(stay.byId("detail-task-ids")?.text, "hold-2");
+    assert.deepEqual(stay.terminalKeys, []);
+
+    let app;
+    let left = false;
+    app = await mountDecisions({
+      snapshot: twoHolds(),
+      deferFocus,
+      execHandler: async (cmd) => { if (cmd === "hc" && !left) { left = true; app.press("backspace"); } },
+    });
+    startDraft(app);
+    await app.flush();
+    assert.equal(app.pastedLines.length, 1);
+    assert.ok(app.byId("decisions-list-view"));
+    app.press("j");
+    app.press("enter");
+    assert.equal(app.byId("detail-task-ids")?.text, "hold-2");
+    assert.deepEqual(app.terminalKeys, []);
+  }
+});
+
+test("keys pressed while a draft is being pasted never reach the terminal", async () => {
+  let app;
+  app = await mountDecisions({
+    snapshot: twoHolds(),
+    execHandler: async (_cmd, args) => {
+      if (args.join(" ").includes("pbcopy")) { app.press("enter"); app.press("3"); }
+    },
+  });
+  startDraft(app);
+  await app.flush();
+  assert.equal(app.pastedLines.length, 1);
+  assert.deepEqual(app.terminalKeys, []);
+});
+
+test("a draft that fails after focusing Firstmate gives the popup the keyboard back", async () => {
+  for (const match of ["mktemp", '"$1" | pbcopy']) {
+    for (const deferFocus of [false, true]) {
+      const app = await mountDecisions({
+        snapshot: twoHolds(),
+        deferFocus,
+        execHandler: async (_cmd, args) => (args.join(" ").includes(match) ? { code: 3, stdout: "", stderr: "" } : undefined),
+      });
+      startDraft(app);
+      await app.flush();
+      assert.equal(app.commands[0].name, "agent.focus");
+      assert.deepEqual(app.pastedLines, []);
+      assert.ok(app.byId("decision-action-error"));
+      app.press("enter");
+      app.press("2");
+      assert.deepEqual(app.terminalKeys, []);
+      assert.equal(app.byId("detail-task-ids")?.text, "hold-2");
+    }
+  }
+});
+
+test("nothing is pasted while a terminal holds the keyboard", async () => {
+  let app;
+  app = await mountDecisions({
+    snapshot: twoHolds(),
+    execHandler: async (_cmd, args) => { if (args.join(" ").includes('"$1" | pbcopy')) app.clickTerminal(); },
+  });
+  startDraft(app);
+  await app.flush();
+  assert.deepEqual(app.pastedLines, []);
+  assert.equal(app.clipboard(), "original clipboard");
+  assert.match(app.byId("decision-action-error")?.text ?? "", /lost the keyboard/);
+});
+
+test("a draft never takes the keyboard from an editor opened while the terminal is being found", async () => {
+  let app;
+  let typed = false;
+  app = await mountDecisions({
+    snapshot: twoHolds(),
+    execHandler: async (cmd) => {
+      if (cmd !== "hc" || typed) return;
+      typed = true;
+      app.press("2");
+      app.byId("decision-opt-free").click({}, app.cx);
+      app.typeFreeText("still typing");
+    },
+  });
+  startDraft(app);
+  await app.flush();
+  assert.equal(app.keyboard(), "editor");
+  assert.deepEqual(app.commands, []);
+  assert.deepEqual(app.pastedLines, []);
+  assert.match(app.byId("decision-action-error")?.text ?? "", /^hold-1: A reply is being edited, so nothing was drafted/);
+  assert.equal(app.textareaState.value(), "still typing");
+});
+
+test("a draft's own focused editor does not block drafting it", async () => {
+  const app = await mountDecisions({ snapshot: twoHolds() });
+  app.press("1");
+  app.byId("decision-opt-free").click({}, app.cx);
+  app.typeFreeText("my words");
+  app.byId("decision-draft-submit").click({}, app.cx);
+  await app.flush();
+  assert.deepEqual(app.pastedLines, ["[Board answer] hold-1: my words "]);
+});
+
+test("a draft failure stays visible when its hold is replaced, on the list, and until the next draft", async () => {
+  const reheld = makeSnapshot([makeRecord({ id: "hold-1", hold_set: "2026-11-11T04:00:00Z" })]);
+  let app;
+  let failed = false;
+  app = await mountDecisions({
+    snapshots: [twoHolds(), reheld],
+    execHandler: async (_cmd, args) => {
+      if (failed || !args.join(" ").includes('"$1" | pbcopy')) return undefined;
+      failed = true;
+      app.press("r");
+      await new Promise((r) => setImmediate(r));
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  startDraft(app);
+  await app.flush();
+  const shown = () => app.byId("decision-action-error")?.text;
+  assert.ok(app.byId("decision-gone"));
+  assert.equal(shown(), "hold-1: Could not copy the reply draft");
+  app.press("backspace");
+  assert.ok(app.byId("decisions-list-view"));
+  assert.equal(shown(), "hold-1: Could not copy the reply draft");
+  startDraft(app);
+  assert.equal(shown(), undefined);
+  await app.flush();
+  assert.equal(app.byId("decision-receipt-pill")?.text, "Drafted · waiting");
+});
+
+test("keyboard navigation scrolls the cursor row into view and opens each detail at its top", async () => {
+  const ids = Array.from({ length: 12 }, (_, i) => `hold-${String(i + 1).padStart(2, "0")}`);
+  const app = await mountDecisions({
+    snapshot: makeSnapshot(ids.map((id, i) => makeRecord({ id, hold_set: `2026-11-11T01:${10 + i}:00Z` }))),
+  });
+  for (let i = 0; i < 11; i++) app.press("j");
+  assert.equal(app.view.listScroll.calls.at(-1), 11);
+  app.press("enter");
+  assert.equal(app.byId("detail-task-ids")?.text, "hold-12");
+  assert.deepEqual(app.view.detailScroll.calls, [0]);
+  app.press("3");
+  assert.deepEqual(app.view.detailScroll.calls, [0, 0]);
+  app.press("backspace");
+  assert.equal(app.view.listScroll.calls.at(-1), 2);
 });
 
 test("FmDecisions tells an inserted draft with failed clipboard cleanup from a draft that was never inserted", async () => {
@@ -1119,7 +1309,7 @@ test("FmDecisions tells an inserted draft with failed clipboard cleanup from a d
   const inserted = await draft(failing('pbcopy < "$1"'));
   assert.equal(inserted.pastedLines.length, 1);
   assert.equal(inserted.byId("decision-receipt-pill")?.text, "Drafted · waiting");
-  assert.match(inserted.byId("decision-action-error")?.text ?? "", /Draft placed.*cleanup failed: Could not restore clipboard text/);
+  assert.match(inserted.byId("decision-action-error")?.text ?? "", /draft placed.*cleanup failed: Could not restore clipboard text/);
 
   const rejected = await draft(failing('"$1" | pbcopy'));
   assert.deepEqual(rejected.pastedLines, []);

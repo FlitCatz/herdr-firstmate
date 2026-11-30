@@ -1,7 +1,6 @@
 {
   "place": "none",
   "title": "Captain's Call",
-  "focusable": true,
   "overlay": {
     "kind": "dialog",
     "width": 720,

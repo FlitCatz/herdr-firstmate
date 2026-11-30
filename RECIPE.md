@@ -223,7 +223,7 @@ Its request controls communicate with the Firstmate session and can ask it to ma
 The layout ships with an empty `home` prop.
 Fill it with the absolute Firstmate installation and home path or the board shows a setup card.
 The home must contain the matching `bin`, `data`, `state`, and `projects` folders and produce `fm-fleet-snapshot.v1` snapshots.
-This build assumes Unix tools such as `sh`, `ps`, Git, and `/usr/bin/env`; opening folders and URLs uses macOS's `open` command.
+This build assumes Unix tools such as `sh`, `ps`, Git, and `/usr/bin/env`; the optional Projects remote lookup and the tests also need Python 3, while local values work without it; opening folders and URLs uses macOS's `open` command.
 
 The panel is sized as a share of the row, not in pixels, because Herdr never shrinks a node sized in pixels: in a narrow window such a panel keeps its width, takes the active-tab pane's room, and runs past the window's right edge.
 The active-tab pane keeps at least 480px and the panel at least 280px; with the sidebar open, a window narrower than about 1,053px leaves the panel running past the right edge.

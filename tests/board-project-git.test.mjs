@@ -258,6 +258,10 @@ test("A lookup compares only the configured upstream, even if a different ref ma
   assert.deepEqual((await read(mapping)).get("woodland"), {
     ahead: 0, behind: null, dirty: 0, detail: "Origin upstream unavailable",
   });
+  await git("-C", seed, "push", "origin", "--delete", "refs/heads/suffix/refs/heads/release");
+  assert.deepEqual((await read(mapping)).get("woodland"), {
+    ahead: 0, behind: null, dirty: 0, detail: "Origin upstream unavailable",
+  });
 });
 
 test("A staged rename counts once whatever the working copy's rename settings are", async (t) => {

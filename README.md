@@ -3,6 +3,7 @@
 A Herdr layout with a Firstmate task board, read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
 Requires Herdr 0.1.18 or later (for terminal `link_handlers`).
 It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools.
+The optional Projects remote lookup and the tests also need Python 3.
 
 To add it using Herdr's sharing steps:
 

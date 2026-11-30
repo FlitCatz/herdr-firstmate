@@ -212,7 +212,7 @@ async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
   const lookup = await checkedOutput(exec, "/usr/bin/env", [
     ...GIT_ENV, ...lookupEnv, "python3", "-I", "-S", "-c", LOOKUP_WITH_DEADLINE,
     String(LOOKUP_TIMEOUT_MS), ...gitArgs,
-    "ls-remote", "--refs", "--exit-code", "--upload-pack=git-upload-pack", "--", source, upstreamRef,
+    "ls-remote", "--refs", "--upload-pack=git-upload-pack", "--", source, upstreamRef,
   ], { timeout: LOOKUP_TIMEOUT_MS + LOOKUP_CLEANUP_GRACE_MS });
   if (lookup === null) return withTrackingAhead("Origin lookup failed");
 

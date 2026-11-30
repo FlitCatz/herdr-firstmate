@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -113,6 +115,70 @@ test("Projects reads only mapped checkouts and refreshes real upstream divergenc
   await rename(remote, join(root, "offline.git"));
   const offline = (await read()).get("woodland");
   assert.deepEqual(offline, { ahead: null, behind: null, dirty: 2, detail: "Origin fetch failed" });
+});
+
+test("Repeated stalled fetches close their transport connections and later checkouts still get counts", async (t) => {
+  const { root, env, git, remote, seed, exec, read } = await fixture(t);
+  const healthy = join(root, "healthy");
+  const stalled = join(root, "stalled");
+  await git("clone", remote, healthy);
+  await git("clone", remote, stalled);
+  await writeFile(join(stalled, "draft"), "unfinished\n");
+  await git("-C", seed, "commit", "--allow-empty", "-m", "Only in origin");
+  await git("-C", seed, "push");
+
+  const connections = [];
+  const server = createServer((socket) => {
+    const closed = once(socket, "close");
+    connections.push({ socket, closed });
+    socket.resume(); // Accept the HTTP request and keep the connection silent.
+  });
+  t.after(async () => {
+    for (const { socket } of connections) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}/woodland.git`;
+  await git("-C", stalled, "remote", "set-url", "origin", origin);
+  const mapping = { stalled: { origin, path: stalled }, healthy: { origin: remote, path: healthy } };
+
+  const run = async (command, args, options) => {
+    if (!args.includes("fetch") || !args.includes(stalled)) return exec(command, args, options);
+    // Model Herdr killing the direct child and waiting for its output pipes to close.
+    const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.resume();
+    child.stderr.resume();
+    const directDeadline = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+    let boardDeadline;
+    try {
+      return await Promise.race([
+        once(child, "close").then(([code]) => ({ code, stdout: "" })),
+        new Promise((resolve) => {
+          boardDeadline = setTimeout(() => resolve({ code: 124 }), options.timeout + 100);
+        }),
+      ]);
+    } finally {
+      clearTimeout(directDeadline);
+      clearTimeout(boardDeadline);
+    }
+  };
+  for (let pass = 0; pass < 2; pass++) {
+    const status = await read(mapping, run);
+    assert.deepEqual(status.get("stalled"), { ahead: null, behind: null, dirty: 1, detail: "Origin fetch failed" });
+    assert.deepEqual(status.get("healthy"), { ahead: 0, behind: 1, dirty: 0 });
+  }
+  assert.equal(connections.length, 2, "each pass reached the silent fictional origin");
+  let timer;
+  try {
+    await Promise.race([
+      Promise.all(connections.map(({ closed }) => closed)),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Git transport kept the silent HTTP connection open after the Board timeout")), 1000); }),
+    ]);
+  } finally { clearTimeout(timer); }
+  const { stdout: processes } = await runFile("/bin/ps", ["-axww", "-o", "command="], { env });
+  assert.deepEqual(processes.split("\n").filter((line) => line.includes("git-remote-http") && line.endsWith(origin)), [],
+    "no HTTP transport process from either fixture pass survives");
 });
 
 test("A working copy whose Git storage is inside Firstmate's projects is neither fetched nor given a Board ref", async (t) => {

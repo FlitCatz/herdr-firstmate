@@ -1,8 +1,61 @@
 const GIT_TIMEOUT_MS = 3000;
 const FETCH_TIMEOUT_MS = 10000;
+const FETCH_CLEANUP_GRACE_MS = 2000;
 const EMPTY_COUNTS = { ahead: null, behind: null, dirty: null };
 const FETCHED_REF = "refs/fm-board/upstream";
 const SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"];
+
+// Herdr's exec timeout stops only its direct child. Give fetch its own
+// process group so Git transport helpers cannot hold its pipes open.
+const FETCH_WITH_DEADLINE = `
+import os
+import signal
+import subprocess
+import sys
+import time
+
+child_changed = False
+interrupted = 0
+
+def note_signal(signum, _frame):
+    global child_changed, interrupted
+    if signum == signal.SIGCHLD:
+        child_changed = True
+    else:
+        interrupted = signum
+
+for signum in (signal.SIGCHLD, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, note_signal)
+
+deadline = time.monotonic() + int(sys.argv[1]) / 1000
+child = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, start_new_session=True)
+timed_out = False
+try:
+    while not child_changed and not interrupted:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        time.sleep(min(remaining, 0.05))
+finally:
+    # Keep the leader unreaped until after signaling its group, so its PID
+    # cannot be reused for an unrelated group during cleanup.
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS can return EPERM when the group contains only the exited leader.
+        if sys.platform != "darwin" or not child_changed:
+            raise
+    code = child.wait()
+
+if interrupted:
+    sys.exit(128 + interrupted)
+if timed_out:
+    sys.exit(124)
+sys.exit(code if code >= 0 else 128 - code)
+`;
 
 // Keep Git rooted at the chosen checkout even if Herdr was started from a worktree.
 const GIT_ENV = [
@@ -74,11 +127,14 @@ function dirtyFiles(records) {
 }
 
 async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
-  const git = (args, timeout = GIT_TIMEOUT_MS, env = []) => checkedOutput(exec, "/usr/bin/env", [
-    ...GIT_ENV, ...env, "git", "-C", path, "--git-dir=.git", "--work-tree=.",
+  const gitArgs = [
+    "git", "-C", path, "--git-dir=.git", "--work-tree=.",
     "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-    "-c", "credential.interactive=false", ...args,
-  ], { timeout });
+    "-c", "credential.interactive=false",
+  ];
+  const git = (args) => checkedOutput(exec, "/usr/bin/env", [
+    ...GIT_ENV, ...gitArgs, ...args,
+  ], { timeout: GIT_TIMEOUT_MS });
 
   const storage = (await git(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]))
     ?.replace(/\r?\n$/, "").split("\n");
@@ -134,11 +190,13 @@ async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
 
   // Use a private ref and override configured refmaps. Even an unusual origin
   // refspec must not update local branches, tags, or the user's tracking refs.
-  const fetch = await git([
+  const fetch = await checkedOutput(exec, "/usr/bin/env", [
+    ...GIT_ENV, ...fetchEnv, "python3", "-I", "-S", "-c", FETCH_WITH_DEADLINE,
+    String(FETCH_TIMEOUT_MS), ...gitArgs,
     "fetch", "--porcelain", "--verbose", "--refmap=", "--no-tags", "--no-prune", "--no-prune-tags", "--no-recurse-submodules",
     "--no-auto-maintenance", "--no-write-commit-graph", "--no-write-fetch-head",
     "--upload-pack=git-upload-pack", "--", source, `+${upstreamRef}:${FETCHED_REF}`,
-  ], FETCH_TIMEOUT_MS, fetchEnv);
+  ], { timeout: FETCH_TIMEOUT_MS + FETCH_CLEANUP_GRACE_MS });
   if (fetch === null) return { ...local, detail: "Origin fetch failed" };
   // Compare the commit this fetch reported, as another Board or worktree can move the shared ref.
   const fetched = fetch.split("\n").find((line) => line.endsWith(` ${FETCHED_REF}`))?.split(" ").at(-2);

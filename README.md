@@ -7,7 +7,7 @@ The optional Projects remote lookup and the tests also need Python 3.
 
 To add it using Herdr's sharing steps:
 
-1. Read [RECIPE.md](RECIPE.md) and the files first: the board runs programs, including Firstmate scripts and `hc`, and reads the Firstmate home and selected project folders outside the mod folder.
+1. Read [RECIPE.md](RECIPE.md) and the files first: the board runs programs, including Firstmate scripts and `hc`, and reads the Firstmate home, its registered local secondmate homes, and selected project folders outside the mod folder.
 2. Copy `layouts/firstmate.json` into your Herdr home's `layouts/` and the three `mods/` folders (`fm-board`, `fm-tabs`, `fm-md-viewer`) into its `mods/`, leaving the recipe, preview, and tests out.
    The layout's PR panel shows the separate [herdr-pr-viewer](https://github.com/FlitCatz/herdr-pr-viewer) mod: install it as its README says, or remove the `pr` block from the layout's panel stack if you do not want it (the tab bar's PR button only appears while that block exists).
    The default Herdr home is `~/.config/herdr-app`.

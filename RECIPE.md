@@ -127,8 +127,9 @@ The command lines are only read to find these jobs; the board does not log or sa
 The Projects list shows up to about 260px of rows and scrolls with the mouse wheel beyond that, so every project is reachable.
 Each project row ends with a folder button that toggles its Files viewer and a terminal button beside it that opens a new focused terminal tab in that project's local copy (`tab.new`), or on right-click opens a popup menu (`Split Vertical`, `Split Horizontal`, `New Tab`) using `terminal.open` / `tab.new` at that project's folder.
 Each collapsed project row shows its delivery mode as a small chip (`Validate product changes`, `Always validate`, `Direct PR`, or `Local only`) and a small outlined `Auto-merge` tag when auto-merge is on for that project.
-Wide panels put the tags beside the project name.
-Narrow panels put the tags and task counts below the title line so the name has more space and the tags can wrap.
+Rows with a mapped working copy also show its Git counts (see [Projects Git status](#projects-git-status)).
+Wide panels put the tags and Git counts beside the project name.
+Narrow panels put the tags, Git counts, and task counts below the title line so the name has more space and the tags and Git counts can wrap.
 Project rows can be expanded to show details (including the delivery mode and `Auto-merge on` or `off`), a project filter (selecting the project's tab in Kanban and filtering lanes in Chains), color choices that replace the automatic color, a folder button, and a removal request.
 The project section can add a repository URL or a selected local repository by sending a request to Firstmate.
 Folded sections, lanes, and cards, collapsed columns, the `Independent` drawer state, the `Kanban | Chains` view mode, the selected Kanban project tab, Kanban hidden projects, the dragged Files viewer split width, and project colors, automatic and chosen, are remembered locally (persisted in `localStorage` across closes, reopens, and Herdr restarts; the first open keeps the 1:1 split default).
@@ -152,6 +153,37 @@ Controls highlight on hover, and project badges and several buttons have explana
 The board watches the home's state and data folders and has a 30-second refresh fallback; each refresh is bounded by a 15-second deadline (showing `Update failed` on timeout while keeping the last board on screen so later refreshes can still run), and the `Updated` time on the tab strip is displayed in Korea time; clicking it, or the `Update failed` notice, refreshes immediately.
 The Checks tab's Registered checks section lists one row per `state/*.check.sh` file (named from the filename) and shows the home-wide last check-sweep timestamp from `state/.last-check` in the viewer's local time, labeled `Last sweep (all checks)` (or `Not recorded` when absent); when the read fails or times out, it shows `Could not read registered checks` instead of a list or sweep time. Per-check running state, per-check last-run time, and check results are not recorded by Firstmate, so the board does not display per-check values and never reads check scripts, outputs, or private check state directories.
 
+### Projects Git status
+
+Create `config/board-project-git.json` under the Firstmate home named in the Board's `home` prop. Use the exact registered project name from `data/projects.md` as the key, enter its expected origin URL, and give the absolute path to your working copy's Git root. Use trusted local working copies outside Firstmate's projects directory. A working copy whose Git directory or common directory is inside Firstmate's projects directory, or cannot be identified, is not checked.
+
+```json
+{
+  "maple-workshop": {
+    "origin": "git@code.example.invalid:woodland/maple-workshop.git",
+    "path": "/Users/example/Work/Maple Workshop"
+  },
+  "orchard-atlas": {
+    "origin": "https://code.example.invalid/woodland/orchard-atlas.git",
+    "path": "/Users/example/Work/Orchard Atlas"
+  }
+}
+```
+
+The Board checks only registered rows with a mapping. It compares the expected URL to the working copy's single Git fetch URL for `origin` (as printed by `git remote get-url --all origin`). Copy that URL in the same spelling, including its protocol and any SSH alias. A missing mapping leaves the row as it was. Hover the counts for their labels and the reason for any unavailable value.
+
+`↑` and `↓` count unique commits on each side when the remote's current upstream commit is already available locally. A bare `↓` means the remote reported a different commit that is unavailable locally. The tooltip says that a fetch is needed to determine the pull count. `↓–` means the remote status is unavailable. In either case `↑` can still count against the local tracking branch. `●` counts staged, unstaged, and untracked file entries, with renames counted once.
+
+A background pass checks the mapping on Board load and roughly every three minutes, one checkout at a time. It asks for the configured upstream branch's commit ID with `git ls-remote` from the working copy, using its existing Git settings and noninteractive credentials. The Board downloads no objects and writes no Git refs, index, or working files. Mapped status uses Git 2.45 or later to disable lazy fetching. Remote lookups also use Python 3 on Herdr's PATH to give each lookup and its transport helpers their own process group with a 10-second deadline. If Python 3 is unavailable, local values can still be counted.
+
+SSH host aliases and identities from your SSH config work as usual, the host key must already be known, and `GIT_SSH_COMMAND` is ignored. A working copy's effective `core.sshCommand` is supported only as `ssh` or `/usr/bin/ssh` with one or more `-i` identity files and optionally `-o IdentitiesOnly=yes`:
+
+```sh
+git config core.sshCommand "ssh -i ~/.ssh/example_work -o IdentitiesOnly=yes"
+```
+
+Each identity path must be absolute or start with `~/`, and may contain letters (A-Z), digits, and `_@+=:,./-`. The Board passes the accepted paths to `/usr/bin/ssh` as separate arguments and never runs the configured command. With any other `core.sshCommand`, including for a non-SSH origin, it skips the remote lookup and the tooltip says `Unsupported core.sshCommand`. With a supported `core.sshCommand`, an SSH origin must use `user@host:path` or `ssh://user@host:port/path` without percent escapes or IPv6 brackets. The user and port are optional.
+
 ## Built from
 
 `layouts/firstmate.json` is a row with a 268px sidebar and a flexible work column. The work column contains the 42px `fm-tabs` block, a row with an active-tab block (weight 1, at least 480px) and a hidden panel stack (weight 2, at least 280px), and a 28px `workspace-status` block. Its root `"link_handlers": ["fm-md-viewer"]` routes matching terminal Cmd/Ctrl-clicks to `fm-md-viewer`.
@@ -169,6 +201,7 @@ They first read the clipboard types with `osascript`; plain text is restored as 
 If the clipboard holds an image, files, or RTFD, which can carry attachments, or holds no plain text at all, nothing is inserted, the clipboard is left untouched, and a notice asks you to paste it first.
 It uses `agent.focus` to focus Firstmate or show a matching worker, `ps` to check supervision processes and the session lock holder's parent processes, `/bin/ps` to list processes for the cards' background job rows, `sh` with `stat` to list `state/*.check.sh` filenames and read the `state/.last-check` mtime (bounded by a 3-second timeout, without reading file contents), and `open` for folders, and for validated HTTPS PR URLs when the PR viewer mod or the layout's PR panel is missing.
 Its `viewer.js` reads selected project or worker folders (skipping symlinks without following them and limiting Git status marks to the selected subpath), lists files through `sh`, and runs read-only Git status commands with optional locks disabled.
+Its `project-git.js` checks mapped working copies by running `git` through `/usr/bin/env`, `python3` for the remote lookup deadline, `/bin/pwd` to resolve folders, and `/usr/bin/printenv` to expand `~` in accepted SSH identity paths, as described in [Projects Git status](#projects-git-status).
 The viewer cancels its pending folder watch when its root changes or it closes.
 The viewer shows read-only syntax-highlighted file contents (colored from Herdr `theme()` tokens in `highlight.js`, adapted from `herdr-pr-viewer`: `ansi5` keyword, `ansi2` string, `dim` comment, `ansi1` number, `ansi3` type, `ansi4` function, `ansi6` constant, boolean, and string escape, `foreground` plain, variable, operator, and punctuation; file contents use a read-only `Editor` whose `EditorState` gets that table from `editorSyntax(t)` when the file opens and passes `"cs"` for C# and `"js"` for TypeScript/JavaScript so Herdr's grammar set recognizes them), Git status decorations (`A`, `M`, `D`, `U`), a source picker for local or worker copies, and a draggable divider beside the board. Known limit in the Files viewer `Editor`: TypeScript files use the JavaScript grammar (keywords, strings, comments, numbers, and functions highlight while TS-only type annotations may stay plain), and Markdown stays plain because Herdr's `EditorState` `syntax` keys do not map `markup.*` scopes.
 Optional `snapshot_file`, `collapsed`, and `ui` props supply saved board data and initial UI state for previews. Among the `ui` props, `focus` opens Focus on a card, `point` rings a card as the NEXT MOVE card line does, `terminalMenu` shows that project's terminal right-click menu open, and `projectMenu` opens the Kanban Projects visibility popover, so previews can show those states without key presses.
@@ -183,6 +216,7 @@ During `herdr-app check`, the Board skips startup reads, helper commands, watche
 ## Watch out
 
 The board is trusted code: it runs `hc`, Firstmate scripts, Git, and other local programs through Herdr, and it reads the configured Firstmate home outside its own mod folder.
+With a [Projects Git status](#projects-git-status) mapping, it also reads the mapped working copies and contacts their origins in the background.
 It reads the screens of live worker terminals every 4 seconds, so whatever a worker prints can appear on its card.
 While a card has a live worker it also lists every process on the machine with its command line every 5 seconds, and the file name of a script a worker runs can appear on its card.
 Its request controls communicate with the Firstmate session and can ask it to make changes.
@@ -190,7 +224,7 @@ Its request controls communicate with the Firstmate session and can ask it to ma
 The layout ships with an empty `home` prop.
 Fill it with the absolute Firstmate installation and home path or the board shows a setup card.
 The home must contain the matching `bin`, `data`, `state`, and `projects` folders and produce `fm-fleet-snapshot.v1` snapshots.
-This build assumes Unix tools such as `sh`, `ps`, Git, and `/usr/bin/env`; opening folders and URLs uses macOS's `open` command.
+This build assumes Unix tools such as `sh`, `ps`, Git, and `/usr/bin/env`; the optional Projects remote lookup and the tests also need Python 3, while local values work without it; opening folders and URLs uses macOS's `open` command.
 
 The panel is sized as a share of the row, not in pixels, because Herdr never shrinks a node sized in pixels: in a narrow window such a panel keeps its width, takes the active-tab pane's room, and runs past the window's right edge.
 The active-tab pane keeps at least 480px and the panel at least 280px; with the sidebar open, a window narrower than about 1,053px leaves the panel running past the right edge.
@@ -209,7 +243,7 @@ The layout and mods expect Herdr's shipped `workspace-chrome`, `spaces`, `agents
 
 All three mod folders (`fm-board`, `fm-tabs`, `fm-md-viewer`) pass `herdr-app check`.
 
-`node --test tests/` passes: it draws the board outside Herdr from `tests/fixtures/snapshot.json`, a fictional snapshot in the shape `fm-fleet-snapshot.sh` prints, and checks the `Files` button, Files viewer syntax colors, the Held groups, the open decisions with their answer drafts, hiding retained decision options on done cards, the Today strip, NEXT MOVE, card bars, Focus keys, Kanban project focus tabs, collapsed Projects row delivery-mode and `Auto-merge` tags, per-project visibility filtering, and persistence, Board keyboard navigation/folding/escape, PR links with and without the PR viewer mod, the tab group below the board, the Registered checks section, and `fm-md-viewer` link routing, same-file tab reuse, and read-only Markdown rendering.
+`node --test tests/` passes: it draws the board outside Herdr from `tests/fixtures/snapshot.json`, a fictional snapshot in the shape `fm-fleet-snapshot.sh` prints, and checks the `Files` button, Files viewer syntax colors, the Held groups, the open decisions with their answer drafts, hiding retained decision options on done cards, the Today strip, NEXT MOVE, card bars, Focus keys, Kanban project focus tabs, Projects row tags and Git counts, per-project visibility filtering, and persistence, Board keyboard navigation/folding/escape, PR links with and without the PR viewer mod, the tab group below the board, the Registered checks section, folder-watch cleanup, Files viewer Git status marks and path guards, check-mode side-effect guards, and `fm-md-viewer` link routing, same-file tab reuse, and read-only Markdown rendering. Temporary Git repositories also exercise origin matching, divergence, working-copy changes, and read-only remote lookups, including timeouts.
 
 The layout opens with the configured Firstmate home, displays the board and panel controls, and switching spaces restores each space's selected panel.
 

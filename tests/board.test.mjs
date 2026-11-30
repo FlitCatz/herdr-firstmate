@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import vm from "node:vm";
 import * as highlight from "../mods/fm-board/highlight.js";
+import { readProjectGit } from "../mods/fm-board/project-git.js";
 
 const runFile = promisify(execFile);
 
@@ -93,7 +94,7 @@ function geometry(items) {
 }
 
 // The Board with the fixture loaded, as Herdr would run it with the preview props.
-async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, terminals = [], focusedTarget = null, stubInsert = true } = {}) {
+async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, terminals = [], focusedTarget = null, stubInsert = true, gitMapping = null } = {}) {
   // The registry the Board reads; tests change it, then reload.
   const registry = { projects: projects ?? ["maple-workshop", "orchard-atlas"], fails: registryFails };
   const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
@@ -132,6 +133,7 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
     h_resizable: element, resizable_panel: element, Popover: { new: (popId) => element().popover_id(popId) }, InputState: { new: input },
     ScrollHandle: { new: () => { const handle = { scroll_to_item(idx) { scrolled.push({ handle, idx }); } }; return handle; } },
     FolderViewer: class { constructor() { this.root = null; } close() { this.root = null; } },
+    readProjectGit,
     props: () => ({ home: HOME, ...(preview ? { snapshot_file: snapshotFile } : {}), collapsed: [], ui }),
     checking: () => checkMode,
     theme: () => theme, settings: () => ({ font_size: 14 }), terminals: () => terminals,
@@ -151,6 +153,7 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
         return prViewer ? "{}" : null;
       }
       if (file === snapshotFile) return customSnapshot ? JSON.stringify(customSnapshot) : readFile(file, "utf8");
+      if (gitMapping && file === `${HOME}/config/board-project-git.json`) return JSON.stringify(gitMapping);
       if (file === `${HOME}/data/projects.md`) {
         if (registry.fails) throw new Error("registry unreadable");
         return registry.projects.map((name) => `- ${name} - Fictional project.\n`).join("");
@@ -241,6 +244,112 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
     },
   };
 }
+
+test("the Projects row renders Git counts, distinguishes unknown values, and omits the group for unmapped rows", async () => {
+  const origin = "https://code.example.invalid/maple-workshop.git";
+  const commit = "a".repeat(40);
+  const remoteOnly = "b".repeat(40);
+  const b = await board({
+    projects: ["maple-workshop", "orchard-atlas", "birch-ledger", "cedar-notes"],
+    ui: { bottomTab: "projects" },
+    gitMapping: {
+      "maple-workshop": { origin, path: "/fictional/workshop" },
+      "birch-ledger": { origin, path: "/fictional/ledger" },
+      "cedar-notes": { origin, path: "/fictional/notes" },
+    },
+    exec: async (command, args, opts) => {
+      const success = (stdout = "") => ({ code: 0, stdout });
+      if (command === "/bin/pwd") return success(`${opts.cwd}\n`);
+      if (args.includes("--git-common-dir")) return success("/fictional/git\n/fictional/git\n");
+      if (args.includes("config")) return success("core.repositoryformatversion\n0\0");
+      if (args.includes("get-url")) return success(args.includes("/fictional/ledger") ? "wrong-origin\n" : `${origin}\n`);
+      if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0? new.txt\0`);
+      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\0refs/remotes/origin/main\n");
+      if (args.includes("--is-shallow-repository")) return success("false\n");
+      if (args.includes("ls-remote")) return success(`${args.includes("/fictional/notes") ? remoteOnly : commit}\trefs/heads/main\n`);
+      if (args.includes("--verify") && !args.includes(`${remoteOnly}^{commit}`)) return success(`${commit}\n`);
+      if (args.includes("rev-list")) return success("2\t0\n");
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  await b.settle();
+  b.redraw();
+  const root = b.items.find((item) => item.id === "root");
+  const resize = root.calls.find(([name]) => name === "on_size_change")[1];
+  const workshop = "project-git-maple-workshop";
+  const verify = () => {
+    assert.equal(b.text(workshop), "↑2 ↓0 ●1");
+    assert.ok(b.items.find((item) => item.id === "project-maple-workshop").childIds.includes(workshop));
+    assert.equal(b.text("project-git-birch-ledger"), "↑– ↓– ●–");
+    assert.equal(b.text("project-git-orchard-atlas"), undefined);
+    assert.equal(b.text("project-git-cedar-notes"), "↑2 ↓ ●1");
+    assert.match(b.items.find((item) => item.id === "project-git-cedar-notes").calls.find(([name]) => name === "tooltip")[1],
+      /Fetch needed to determine the pull count/);
+    assert.equal(b.items.find((item) => item.id === workshop).calls.find(([name]) => name === "tooltip")[1],
+      "Commits to push: 2 · Commits to pull: 0 · Uncommitted changes: 1");
+  };
+  verify();
+  resize({ width: 360 }, { notify() {} });
+  b.redraw();
+  verify();
+});
+
+test("A hung Git check ends on its deadline, and an empty registry read uses no interval", async () => {
+  const origin = "https://code.example.invalid/maple-workshop.git";
+  const commit = "a".repeat(40);
+  const releases = [];
+  let lookupHangs = true;
+  const b = await board({
+    ui: { bottomTab: "projects" },
+    gitMapping: {
+      "maple-workshop": { origin, path: "/fictional/workshop" },
+      "orchard-atlas": { origin, path: "/fictional/atlas" },
+    },
+    exec: async (command, args, opts) => {
+      const success = (stdout = "") => ({ code: 0, stdout });
+      if (command === "/bin/pwd") return success(`${opts.cwd}\n`);
+      if (args.includes("--git-common-dir")) return success("/fictional/git\n/fictional/git\n");
+      if (args.includes("config")) return success("core.repositoryformatversion\n0\0");
+      if (args.includes("get-url")) return success(`${origin}\n`);
+      if (args.includes("status")) return success(`# branch.oid ${commit}\0# branch.head main\0`);
+      if (args.includes("for-each-ref")) return success("refs/heads/main\0origin\0refs/heads/main\0refs/remotes/origin/main\n");
+      if (args.includes("--is-shallow-repository")) return success("false\n");
+      if (args.includes("--verify")) return success(`${commit}\n`);
+      if (args.includes("ls-remote")) {
+        const result = success(`${commit}\trefs/heads/main\n`);
+        // Settles only when released, as when ssh holds the output of a stopped lookup open.
+        if (lookupHangs && args.includes("/fictional/workshop")) return new Promise((resolve) => releases.push(() => resolve(result)));
+        return result;
+      }
+      if (args.includes("rev-list")) return success("0\t0\n");
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  const until = async (done) => { for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 0)); assert.ok(done()); };
+  await until(() => releases.length === 1);
+  b.timers.findLast(({ ms }) => ms > 10000 && ms < 15000).fn();
+  await b.settle();
+  b.redraw();
+  assert.equal(b.text("project-git-maple-workshop"), "↑0 ↓– ●0");
+  assert.equal(b.text("project-git-orchard-atlas"), "↑0 ↓0 ●0");
+  releases[0]();
+  await b.settle();
+  b.redraw();
+  assert.equal(b.text("project-git-maple-workshop"), "↑0 ↓– ●0", "a late result changes nothing");
+
+  // A due pass that meets an empty registry read waits for the next good read.
+  lookupHangs = false;
+  b.view.projectGitStarted = -Infinity;
+  b.registry.projects = [];
+  await b.reload();
+  assert.equal(b.view.projectGitStarted, -Infinity);
+  b.registry.projects = ["maple-workshop", "orchard-atlas"];
+  await b.reload();
+  await b.settle();
+  b.redraw();
+  assert.equal(b.text("project-git-maple-workshop"), "↑0 ↓0 ●0");
+  assert.equal(b.text("project-git-orchard-atlas"), "↑0 ↓0 ●0");
+});
 
 // Arrays the Board builds belong to its own context; these copy them so they compare as plain arrays.
 const matches = (view) => Array.from(view.matchIds());

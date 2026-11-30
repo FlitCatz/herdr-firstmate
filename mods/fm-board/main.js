@@ -1911,16 +1911,16 @@ export default class FmBoard extends View {
 
   projectGitCounts(name, git, t) {
     const counts = [
-      ["↑", git.ahead, "Commits to push"],
-      ["↓", git.behind, "Commits to pull"],
-      ["●", git.dirty, "Uncommitted changes"],
+      ["↑", git.ahead, "Commits to push", t.ansi2],
+      ["↓", git.behind, "Commits to pull", t.ansi1],
+      ["●", git.dirty, "Uncommitted changes", git.stagedOnly ? t.ansi2 : t.ansi1],
     ];
     const description = counts.map(([, n, label]) => `${label}: ${n ?? "unknown"}`).join(" · ");
     return h_flex().id(`project-git-${name}`).flex_none().gap(5).items_center()
       .font_family(DATA_FONT).text_size(this.fs(11)).tooltip(git.detail ? `${description} · ${git.detail}` : description)
-      .children(counts.map(([symbol, n]) => {
+      .children(counts.map(([symbol, n, , activeColor]) => {
         const unnumbered = symbol === "↓" && git.remoteChanged;
-        return div().text_color(n > 0 || unnumbered ? t.foreground : t.dim)
+        return div().text_color(n > 0 || unnumbered ? activeColor : t.dim)
           .when(unnumbered, (el) => el.min_w(this.fs(14)))
           .child(unnumbered ? symbol : `${symbol}${n ?? "–"}`);
       }));

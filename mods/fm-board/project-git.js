@@ -116,14 +116,19 @@ function sshTransport(origin, identityArgs) {
   return `ext::${args.map((arg) => arg.replace(/[% ]/g, "%$&")).join(" ")}`;
 }
 
-function dirtyFiles(records) {
+function dirtyStatus(records) {
   let count = 0;
+  let allStaged = true;
   for (let i = 0; i < records.length; i++) {
-    if (!/^[12u?] /.test(records[i])) continue;
+    const record = records[i];
+    if (!/^[12u?] /.test(record)) continue;
     count++;
-    if (records[i].startsWith("2 ")) i++; // A rename has one additional NUL-delimited path.
+    if (!((record.startsWith("1 ") || record.startsWith("2 ")) && record[2] !== "." && record[3] === ".")) {
+      allStaged = false;
+    }
+    if (record.startsWith("2 ")) i++; // A rename has one additional NUL-delimited path.
   }
-  return count;
+  return { count, stagedOnly: count > 0 && allStaged };
 }
 
 async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
@@ -157,7 +162,8 @@ async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
     "--find-renames", "--untracked-files=all", "--ignore-submodules=none"]);
   if (status === null) return { ...EMPTY_COUNTS, detail: "Working copy status unavailable" };
   const records = status.split("\0");
-  const local = { ...EMPTY_COUNTS, dirty: dirtyFiles(records) };
+  const { count: dirty, stagedOnly } = dirtyStatus(records);
+  const local = { ...EMPTY_COUNTS, dirty, ...(stagedOnly ? { stagedOnly: true } : {}) };
   const head = records.find((line) => line.startsWith("# branch.oid "))?.slice("# branch.oid ".length);
   const branch = records.find((line) => line.startsWith("# branch.head "))?.slice("# branch.head ".length);
   if (!COMMIT_ID.test(head ?? "") || !branch || branch === "(detached)") {
@@ -176,7 +182,7 @@ async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
 
   const compare = async (tip) => {
     const counts = (await git(["rev-list", "--left-right", "--count", `${head}...${tip}`, "--"]))?.trim().match(/^(\d+)\s+(\d+)$/);
-    return counts ? { ahead: Number(counts[1]), behind: Number(counts[2]), dirty: local.dirty } : null;
+    return counts ? { ...local, ahead: Number(counts[1]), behind: Number(counts[2]) } : null;
   };
   const withTrackingAhead = async (detail, missingRemoteTip = null) => {
     const tip = trackingRef

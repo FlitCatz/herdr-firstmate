@@ -52,7 +52,7 @@ async function sshIdentityArgs(exec, value) {
 // Git runs GIT_SSH_COMMAND and core.sshCommand through a shell. Its ext transport
 // instead starts a program from an argument list, so a chosen identity goes through that.
 function sshTransport(origin, identityArgs) {
-  const target = /^(?:ssh|git\+ssh|ssh\+git):\/\/((?:\w[\w.+-]*@)?\w[\w.-]*)(?::(\d+))?(\/[^%]+)$/.exec(origin);
+  const target = /^ssh:\/\/((?:\w[\w.+-]*@)?\w[\w.-]*)(?::(\d+))?(\/[^%]+)$/.exec(origin);
   const short = /^((?:\w[\w.+-]*@)?\w[\w.-]*):(?!\/\/)([^-].*)$/.exec(origin);
   if (!target && !short) return null;
   const destination = target ? target[1] : short[1];
@@ -93,8 +93,8 @@ async function checkWorkingCopy(exec, path, expectedOrigin, cloneRoots) {
   if (origin?.replace(/\r?\n$/, "") !== expectedOrigin) {
     return { ...EMPTY_COUNTS, detail: origin ? "Origin does not match the mapping" : "Origin unavailable" };
   }
-  const status = await git(["status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind",
-    "--untracked-files=all", "--ignore-submodules=none"]);
+  const status = await git(["-c", "status.renameLimit=1000", "status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind",
+    "--find-renames", "--untracked-files=all", "--ignore-submodules=none"]);
   if (status === null) return { ...EMPTY_COUNTS, detail: "Working copy status unavailable" };
   const records = status.split("\0");
   const local = { ...EMPTY_COUNTS, dirty: dirtyFiles(records) };

@@ -181,6 +181,28 @@ test("Replacing upstream branch names in either direction keeps counts and leave
   assert.equal(await git("-C", working, "for-each-ref", "--format=%(refname)", "refs/fm-board"), "refs/fm-board/upstream");
 });
 
+test("A staged rename counts once whatever the working copy's rename settings are", async (t) => {
+  const { root, git, remote, seed, read } = await fixture(t);
+  const names = ["birch", "maple"];
+  const lines = (name) => Array.from({ length: 60 }, (_, i) => `${name} line ${i}\n`).join("");
+  for (const name of names) await writeFile(join(seed, name), lines(name));
+  await git("-C", seed, "add", ".");
+  await git("-C", seed, "commit", "-m", "Trees");
+  await git("-C", seed, "push");
+  const working = join(root, "working");
+  await git("clone", remote, working);
+  for (const name of names) {
+    await git("-C", working, "mv", name, `${name} renamed`);
+    await writeFile(join(working, `${name} renamed`), `${lines(name)}edited\n`);
+  }
+  await git("-C", working, "add", ".");
+  for (const [key, value] of [["status.renames", "false"], ["diff.renames", "false"], ["status.renameLimit", "1"], ["diff.renameLimit", "1"]]) {
+    await git("-C", working, "config", key, value);
+    assert.equal((await read({ woodland: { origin: remote, path: working } })).get("woodland").dirty, 2, key);
+    await git("-C", working, "config", "--unset", key);
+  }
+});
+
 test("A count uses the commit its own fetch read when another Board moves the private ref", async (t) => {
   const { root, git, remote, seed, exec, read } = await fixture(t);
   const working = join(root, "working");
@@ -253,9 +275,22 @@ test("core.sshCommand reaches SSH only as accepted identity arguments", async (t
     "git@code.example.invalid", "git-upload-pack '~woodland/app.git'"]);
   env.HOME = root;
 
+  const withheld = { ahead: null, behind: null, dirty: 0 };
+  for (const scheme of ["git+ssh", "ssh+git"]) {
+    const alias = `${scheme}://git@code.example.invalid/woodland/app.git`;
+    await rm(log);
+    await setOrigin(alias);
+    await git("-C", working, "config", "core.sshCommand", "ssh -i /fictional/one");
+    assert.deepEqual(await check(alias), { ...withheld, detail: "Origin fetch failed" }, alias);
+    await assert.rejects(readFile(log), { code: "ENOENT" });
+    await git("-C", working, "config", "--unset", "core.sshCommand");
+    assert.deepEqual(await check(alias), counted, `${alias} without core.sshCommand`);
+    assert.ok((await sshArgs()).includes("git@code.example.invalid"));
+  }
+  await setOrigin(url);
+
   await rm(log);
   fetches = 0;
-  const withheld = { ahead: null, behind: null, dirty: 0 };
   const marker = join(root, "evaluated");
   for (const value of [
     "", "ssh", "ssh -o IdentitiesOnly=yes", "ssh -i", "ssh -i relative", "ssh -i -v", "ssh -i ~other/key", "ssh -i /a -v",

@@ -176,7 +176,7 @@ The Board checks only registered rows with a mapping. It compares the expected U
 
 A background pass checks the mapping on Board load and roughly every three minutes, one checkout at a time. It asks for the configured upstream branch's commit ID with `git ls-remote` from the working copy, using its existing Git settings and noninteractive credentials. The Board downloads no objects and writes no Git refs, index, or working files. Mapped status uses Git 2.45 or later to disable lazy fetching. Remote lookups also use Python 3 on Herdr's PATH to give each lookup and its transport helpers their own process group with a 10-second deadline. If Python 3 is unavailable, local values can still be counted.
 
-SSH host aliases and identities from your SSH config work as usual, and `GIT_SSH_COMMAND` is ignored. A working copy's effective `core.sshCommand` is supported only as `ssh` or `/usr/bin/ssh` with one or more `-i` identity files and optionally `-o IdentitiesOnly=yes`:
+SSH host aliases and identities from your SSH config work as usual, the host key must already be known, and `GIT_SSH_COMMAND` is ignored. A working copy's effective `core.sshCommand` is supported only as `ssh` or `/usr/bin/ssh` with one or more `-i` identity files and optionally `-o IdentitiesOnly=yes`:
 
 ```sh
 git config core.sshCommand "ssh -i ~/.ssh/example_work -o IdentitiesOnly=yes"
@@ -216,6 +216,7 @@ During `herdr-app check`, the Board skips startup reads, helper commands, watche
 ## Watch out
 
 The board is trusted code: it runs `hc`, Firstmate scripts, Git, and other local programs through Herdr, and it reads the configured Firstmate home outside its own mod folder.
+With a [Projects Git status](#projects-git-status) mapping, it also reads the mapped working copies and contacts their origins in the background.
 It reads the screens of live worker terminals every 4 seconds, so whatever a worker prints can appear on its card.
 While a card has a live worker it also lists every process on the machine with its command line every 5 seconds, and the file name of a script a worker runs can appear on its card.
 Its request controls communicate with the Firstmate session and can ask it to make changes.

@@ -56,6 +56,10 @@ export default class FmDecisions extends View {
     this.draftError = "";
     this.drafting = false;
     this.pasting = false;
+    /** @type {string | null} */
+    this.handoff = null;
+    /** @type {Set<string>} */
+    this.keysDown = new Set();
     /** @type {{ timer: any } | null} */
     this.activeRefresh = null;
     /** @type {any[]} */
@@ -180,7 +184,36 @@ export default class FmDecisions extends View {
     if (!this.homePath) throw new Error("Firstmate home not configured");
     const r = await this.fm("fm-fleet-snapshot.sh", ["--json"], { timeout: FM_EXEC_TIMEOUT_MS });
     if (r.code !== 0) throw new Error(r.stderr?.trim() || `snapshot exited ${r.code}`);
-    return JSON.parse(r.stdout);
+    const snapshot = JSON.parse(r.stdout);
+    if (snapshot?.schema !== "fm-fleet-snapshot.v1") {
+      throw new Error(`Unknown snapshot schema ${snapshot?.schema ?? "(none)"}`);
+    }
+    return snapshot;
+  }
+
+  applySnapshot(snapshot) {
+    this.items = pendingDecisionsFromSnapshot(snapshot, Date.now());
+    this.generated = snapshot.generated ?? "";
+    this.loaded = true;
+    this.error = null;
+    this.trackedDrafts = reconcileTrackedDrafts(this.trackedDrafts, snapshot, null);
+
+    // Keep cursor on a valid row in list view without altering selectedKey on detail view.
+    if (this.items.length && !this.items.some((x) => x.holdKey === this.cursorKey)) {
+      this.moveCursor(this.items[0].holdKey);
+    } else if (!this.items.length) {
+      this.cursorKey = null;
+    }
+    const activeItem = this.items.find((x) => x.holdKey === this.selectedKey);
+    if (activeItem) this.ensureDraftInput(this.selectedKey, activeItem);
+    else if (this.editorFocused) this.releaseEditor();
+  }
+
+  // blur() alone leaves the keyboard with the dialog, where no popup key handler hears it.
+  releaseEditor() {
+    this.replyInput.blur();
+    this.editorFocused = false;
+    this.handle.focus();
   }
 
   refresh(cx, { force = false } = {}) {
@@ -205,25 +238,7 @@ export default class FmDecisions extends View {
       try {
         const snapshot = await this.loadSnapshot();
         if (!isCurrent()) return;
-        if (snapshot?.schema !== "fm-fleet-snapshot.v1") {
-          throw new Error(`Unknown snapshot schema ${snapshot?.schema ?? "(none)"}`);
-        }
-        this.items = pendingDecisionsFromSnapshot(snapshot, Date.now());
-        this.generated = snapshot.generated ?? "";
-        this.loaded = true;
-        this.error = null;
-        this.trackedDrafts = reconcileTrackedDrafts(this.trackedDrafts, snapshot, null);
-
-        // Keep cursor on a valid row in list view without altering selectedKey on detail view.
-        if (this.items.length && !this.items.some((x) => x.holdKey === this.cursorKey)) {
-          this.moveCursor(this.items[0].holdKey);
-        } else if (!this.items.length) {
-          this.cursorKey = null;
-        }
-        if (this.selectedKey) {
-          const activeItem = this.items.find((x) => x.holdKey === this.selectedKey) ?? null;
-          if (activeItem) this.ensureDraftInput(this.selectedKey, activeItem);
-        }
+        this.applySnapshot(snapshot);
       } catch (e) {
         if (!isCurrent()) return;
         this.error = String(e?.message ?? e);
@@ -260,11 +275,9 @@ export default class FmDecisions extends View {
 
   goBack(cx) {
     if (this.pasting) return;
-    this.replyInput.blur();
-    this.editorFocused = false;
     this.view = "list";
     this.moveCursor(this.items.some((x) => x.holdKey === this.selectedKey) ? this.selectedKey : this.cursorKey);
-    this.handle.focus();
+    this.releaseEditor();
     cx.notify();
   }
 
@@ -275,9 +288,7 @@ export default class FmDecisions extends View {
     if (choice === "free") {
       this.replyInput.focus();
     } else {
-      this.replyInput.blur();
-      this.editorFocused = false;
-      this.handle.focus();
+      this.releaseEditor();
     }
     cx.notify();
   }
@@ -318,11 +329,10 @@ export default class FmDecisions extends View {
     return null;
   }
 
-  // Reuses the Board's clipboard-preserving draft paste into Firstmate without ever sending Enter.
-  // Unlike the Board, the popup takes the keyboard back before pasting: terminal.paste then uses the
-  // focused pane, and no key pressed after the paste can reach the draft in Firstmate's input.
-  // Throws when nothing was inserted; returns the cleanup error, or "", once the draft is inserted.
-  async pasteToFirstmate(terminal, line, cx) {
+  // Copies the Board's clipboard-preserving draft paste; Herdr loads no module outside a mod's folder.
+  // `assertSafe` throws when the draft must not go in. Throws when nothing was inserted; returns the
+  // cleanup error, or "", once the draft is inserted.
+  async pasteToFirstmate(terminal, line, cx, assertSafe) {
     this.pasting = true;
     let inserted = false;
     let cleanupError = "";
@@ -353,11 +363,9 @@ export default class FmDecisions extends View {
       if (types.some((x) => IMAGE_OR_FILE_CLIPBOARD_TYPE.test(x))) {
         throw new Error("Clipboard holds an image or file, so nothing was drafted. Paste it first, then try again.");
       }
-      if (this.editorFocused) throw new Error("A reply is being edited, so nothing was drafted. Finish it, then try again.");
+      assertSafe();
       run("agent.focus", { terminal });
-      this.handle.focus();
       await new Promise((resolve) => cx.timer.after(100, () => resolve(null)));
-      this.handle.focus();
       if (focused()?.terminal !== terminal) throw new Error("Could not focus the Firstmate terminal");
       if ((await pasteboardCount()) !== count0) throw new Error("Clipboard changed while drafting; try again");
       const previous = await clip(
@@ -376,7 +384,7 @@ export default class FmDecisions extends View {
       written = true;
       writtenCount = await pasteboardCount().catch(() => null);
       if (focused()?.terminal !== terminal) throw new Error("Firstmate terminal focus changed; try again");
-      if (!this.handle.is_focused()) throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
+      assertSafe();
       run("terminal.paste");
       inserted = true;
       await new Promise((resolve) => cx.timer.after(300, () => resolve(null)));
@@ -421,10 +429,17 @@ export default class FmDecisions extends View {
 
     this.drafting = true;
     this.draftError = "";
-    this.replyInput.blur();
-    this.editorFocused = false;
-    this.handle.focus();
+    this.releaseEditor();
     cx.notify();
+
+    const assertSafe = () => {
+      if (this.closed) throw new Error("The popup closed, so nothing was drafted.");
+      if (!this.items.some((x) => x.holdKey === holdKey)) {
+        throw new Error("The hold changed or is no longer pending, so nothing was drafted.");
+      }
+      if (this.editorFocused) throw new Error("A reply is being edited, so nothing was drafted. Finish it, then try again.");
+      if (!this.handle.is_focused()) throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
+    };
 
     cx.spawn(async (cx) => {
       try {
@@ -433,7 +448,10 @@ export default class FmDecisions extends View {
         if (!terminal) {
           throw new Error("Could not find the live Firstmate terminal; nothing was drafted.");
         }
-        const cleanupError = await this.pasteToFirstmate(terminal, formatted.terminalLine, cx);
+        const snapshot = await this.loadSnapshot();
+        if (this.closed) return;
+        this.applySnapshot(snapshot);
+        const cleanupError = await this.pasteToFirstmate(terminal, formatted.terminalLine, cx, assertSafe);
         if (this.closed) return;
         this.trackedDrafts.set(holdKey, {
           holdKey,
@@ -446,20 +464,46 @@ export default class FmDecisions extends View {
           status: "drafted",
           statusNote: "Drafted in Firstmate input — review and press Enter there to send",
         });
-        if (cleanupError) {
+        if (this.editorFocused && this.selectedKey === holdKey) this.releaseEditor();
+        if (!cleanupError) {
+          this.handoff = terminal;
+          this.completeHandoff(cx);
+        } else {
           this.draftError = `${taskIds.join(", ")}: draft placed in Firstmate input, but cleanup failed: ${cleanupError}`;
         }
       } catch (e) {
         if (this.closed) return;
         this.draftError = `${taskIds.join(", ")}: ${e instanceof Error ? e.message : String(e)}`;
       } finally {
-        this.drafting = false;
+        if (!this.handoff) this.drafting = false;
         if (!this.closed) cx.notify();
       }
     });
   }
 
+  // Closes the popup onto Firstmate's input once no key is held, so a repeating key cannot follow
+  // the keyboard into the terminal. Stays open while an editor is in use.
+  completeHandoff(cx) {
+    if (this.keysDown.size) return;
+    const terminal = this.handoff;
+    this.handoff = null;
+    this.drafting = false;
+    if (this.handle.is_focused()) {
+      this.closeSelf();
+      run("agent.focus", { terminal });
+    } else {
+      cx.notify();
+    }
+  }
+
+  onKeyUp(e, cx) {
+    this.keysDown.delete(e.key);
+    if (this.handoff) this.completeHandoff(cx);
+  }
+
   onKeyDown(e, cx) {
+    // macOS reports no key-up for a key pressed with Cmd.
+    if (!e.modifiers?.platform) this.keysDown.add(e.key);
     const res = handlePopupKey(
       { view: this.view, cursorKey: this.cursorKey, selectedKey: this.selectedKey },
       e,
@@ -1509,6 +1553,7 @@ export default class FmDecisions extends View {
       .text_color(t.foreground)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
+      .on_key_up((e, cx) => this.onKeyUp(e, cx))
       .child(this.renderHeader(t))
       .when(Boolean(this.error), (el) =>
         el.child(this.renderErrorBanner(

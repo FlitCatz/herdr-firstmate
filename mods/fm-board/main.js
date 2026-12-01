@@ -2814,15 +2814,20 @@ export default class FmBoard extends View {
     });
   }
 
-  /** @param {string} cmd @param {import("gpui-kit").Context | import("gpui-kit").AsyncContext} cx */
-  handleCommand(cmd, cx) {
-    if (cmd !== "focus") return;
+  /** @param {import("gpui-kit").Context | import("gpui-kit").AsyncContext} cx */
+  focusBoardKeys(cx) {
     this.keys.focus();
     if (!this.focusMode) {
       if (this.cards) this.placeCursor();
       else this.pendingInitialCursor = true;
     }
     cx.notify();
+  }
+
+  /** @param {string} cmd @param {import("gpui-kit").Context | import("gpui-kit").AsyncContext} cx */
+  handleCommand(cmd, cx) {
+    if (cmd === "search") { this.focusSearch(cx); return; }
+    if (cmd === "focus") this.focusBoardKeys(cx);
   }
 
   // Keeps the cursor on a drawn card, starting with the first.
@@ -2962,6 +2967,25 @@ export default class FmBoard extends View {
     cx?.timer?.after?.(0, (later) => later.notify());
   }
 
+  /** @param {import("gpui-kit").Context | import("gpui-kit").AsyncContext} cx */
+  focusSearch(cx) {
+    this.search.focus?.();
+    cx.notify();
+  }
+
+  /** @param {import("gpui-kit").Context} cx */
+  focusBoardFromSearch(cx) {
+    this.search.blur?.();
+    this.keys.focus();
+    if (!this.focusMode) {
+      if (this.cards) {
+        const cards = this.boardCards();
+        if (!cards.some((c) => c.key === this.cursorId)) this.cursorId = cards[0]?.key ?? null;
+      } else this.pendingInitialCursor = true;
+    }
+    cx.notify();
+  }
+
   /** @param {import("gpui-kit").Context} cx */
   returnToTerminal(cx) {
     const target = focused();
@@ -3008,6 +3032,10 @@ export default class FmBoard extends View {
       }
       if (e.key === "o" && c.terminal) { this.openWorker(c, cx); return true; }
       return false;
+    }
+    if (e.key === "/" && !e.modifiers?.shift && !e.modifiers?.function && e.key_char !== "?") {
+      this.focusSearch(cx);
+      return true;
     }
     if (this.viewMode === "kanban") {
       if (e.key === "j" || e.key === "down") { this.moveKanbanCursor(0, 1, cx); return true; }
@@ -4491,17 +4519,30 @@ export default class FmBoard extends View {
     };
     return h_flex().id("kanban-search").flex_none().gap(4).items_center().flex_wrap()
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && (this.query || this.search.value())) { this.clearSearch(cx); cx.stop_propagation(); }
-        else if (e.key === "escape" && (this.inspectorOpen || this.selectedCardId)) { this.clearChainSelection(cx); cx.stop_propagation(); }
+        if (e.key !== "escape") return;
+        const searchFocused = this.focusedInputs.has(this.search);
+        if (this.query || this.search.value()) {
+          this.clearSearch(cx);
+          if (searchFocused) this.focusBoardFromSearch(cx);
+          cx.stop_propagation();
+        } else if (searchFocused) {
+          this.focusBoardFromSearch(cx);
+          cx.stop_propagation();
+        } else if (this.inspectorOpen || this.selectedCardId) {
+          this.clearChainSelection(cx);
+          cx.stop_propagation();
+        }
       })
       .child(h_flex().id("view-mode-toggle").flex_none().gap(2).p(2).rounded(6).bg(t.surface).border(1).border_color(t.border)
         .child(modeTab("view-mode-kanban", "kanban", "Kanban"))
         .child(modeTab("view-mode-chains", "chains", chainsLabel)))
       .child(div().flex_1().min_w(120).child(this.field(this.search, t)))
-      .child(div().id("search-find").flex_none().p(5).rounded(5).cursor_pointer().bg(t.raised)
-        .hover((s) => s.bg(t.hover)).tooltip("Find next (Enter) · Esc clears")
+      .child(h_flex().id("search-find").flex_none().gap(4).items_center().px(6).py(3.5).rounded(5).cursor_pointer().bg(t.raised)
+        .hover((s) => s.bg(t.hover))
+        .tooltip(this.focusMode ? "Find next (Enter) · Esc clears" : "Focus search (/) · Find next (Enter) · Esc clears")
         .on_click((_e, cx) => this.findNext(cx))
-        .child(svg("mods/workspace-chrome/search.svg").size(this.fs(14)).text_color(t.muted)))
+        .child(svg("mods/workspace-chrome/search.svg").size(this.fs(14)).text_color(t.muted))
+        .when(!this.focusMode, (el) => el.child(this.keyCap("/", t))))
       .when(count !== null, (el) =>
         el.child(div().flex_none().text_size(this.fs(11)).text_color(matches.length ? t.muted : t.blocked).child(count)))
       .when(this.viewMode === "kanban", (el) =>

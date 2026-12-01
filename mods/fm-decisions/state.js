@@ -2,7 +2,8 @@
 // Reads only Firstmate's main-owned `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) contract —
 // no Board fleet snapshot, no captain-hold routing, and no new storage or sync schema.
 
-const CONTROL_AND_BREAKS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+const CONTROL_OR_BREAK = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const CONTROL_AND_BREAKS = new RegExp(`${CONTROL_OR_BREAK.source}+`, "g");
 
 /** @param {unknown} raw */
 export function normalizeHome(raw) {
@@ -81,7 +82,7 @@ export function parseChatAsks(raw) {
     if (!isPlainObject(entry)) {
       return { ok: false, error: `Ask #${i + 1} in state/chat-asks.json is not an object` };
     }
-    if (typeof entry.id !== "string" || !entry.id.trim() || CONTROL_AND_BREAKS.test(entry.id)) {
+    if (typeof entry.id !== "string" || !entry.id.trim() || CONTROL_OR_BREAK.test(entry.id)) {
       return { ok: false, error: `Ask #${i + 1} in state/chat-asks.json has an invalid id` };
     }
     const id = entry.id.trim();
@@ -116,7 +117,7 @@ export function parseChatAsks(raw) {
       if (!isPlainObject(opt)) {
         return { ok: false, error: `Option #${j + 1} of ask "${id}" is not an object` };
       }
-      if (typeof opt.key !== "string" || !opt.key.trim() || CONTROL_AND_BREAKS.test(opt.key)) {
+      if (typeof opt.key !== "string" || !opt.key.trim() || CONTROL_OR_BREAK.test(opt.key)) {
         return { ok: false, error: `Option #${j + 1} of ask "${id}" has an invalid key` };
       }
       if (typeof opt.label !== "string" || !opt.label.trim()) {
@@ -149,9 +150,9 @@ export function parseChatAsks(raw) {
  * reply text directly without inventing an option key. Newlines and control characters are
  * collapsed to spaces so pasting can never press Enter.
  * @param {string} askId
- * @param {{ choice: string, options?: { key: string, label: string }[], freeText?: string }} input
+ * @param {{ free: boolean, choice: string, options?: { key: string, label: string }[], freeText?: string }} input
  */
-export function formatChatAnswerDraft(askId, { choice, options = [], freeText = "" }) {
+export function formatChatAnswerDraft(askId, { free, choice, options = [], freeText = "" }) {
   const id = typeof askId === "string" ? oneLine(askId) : "";
   if (!id) return { ok: false, error: "No question identity available" };
   const draft = (replyText) => ({
@@ -159,7 +160,7 @@ export function formatChatAnswerDraft(askId, { choice, options = [], freeText = 
     terminalLine: `${`[Chat answer] ${id}: ${replyText}`.replace(CONTROL_AND_BREAKS, " ").trim()} `,
   });
 
-  if (choice === "free") {
+  if (free) {
     const trimmed = String(freeText ?? "").trim();
     if (!oneLine(trimmed)) return { ok: false, error: "Write a reply before drafting" };
     return draft(trimmed);

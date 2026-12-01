@@ -107,6 +107,14 @@ test("parseChatAsks preserves exact file order, supports optional fields, handle
   ]) {
     assert.equal(parseChatAsks(bad).ok, false, `expected failure for ${bad}`);
   }
+
+  // The same invalid file fails on every read, not only the first.
+  for (const bad of [
+    makeChatAsksJson([makeAsk({ id: "bad\nid" })]),
+    makeChatAsksJson([makeAsk({ options: [{ key: "bad\nkey", label: "One" }] })]),
+  ]) {
+    assert.deepEqual([1, 2, 3, 4].map(() => parseChatAsks(bad).ok), [false, false, false, false], bad);
+  }
 });
 
 test("formatChatAnswerDraft formats [Chat answer] presets with key + label, free text without inventing a key, single-line, and blocks blanks", () => {
@@ -115,16 +123,17 @@ test("formatChatAnswerDraft formats [Chat answer] presets with key + label, free
     { key: "B", label: "Side-panel form" },
   ];
 
-  assert.equal(formatChatAnswerDraft("ask-cost-edit", { choice: "", options, freeText: "" }).ok, false);
-  assert.equal(formatChatAnswerDraft("ask-cost-edit", { choice: "free", options, freeText: "  \n\t  " }).ok, false);
-  assert.equal(formatChatAnswerDraft("", { choice: "A", options, freeText: "" }).ok, false);
+  assert.equal(formatChatAnswerDraft("ask-cost-edit", { free: false, choice: "", options, freeText: "" }).ok, false);
+  assert.equal(formatChatAnswerDraft("ask-cost-edit", { free: true, choice: "", options, freeText: "  \n\t  " }).ok, false);
+  assert.equal(formatChatAnswerDraft("", { free: false, choice: "A", options, freeText: "" }).ok, false);
 
-  const preset = formatChatAnswerDraft("ask-cost-edit", { choice: "B", options, freeText: "" });
+  const preset = formatChatAnswerDraft("ask-cost-edit", { free: false, choice: "B", options, freeText: "" });
   assert.equal(preset.ok, true);
   assert.equal(preset.terminalLine, "[Chat answer] ask-cost-edit: B Side-panel form ");
 
   const multiline = formatChatAnswerDraft("ask-rollout", {
-    choice: "free",
+    free: true,
+    choice: "",
     options,
     freeText: "Use option 2 for the pilot\nReview metrics after 3 days",
   });
@@ -544,6 +553,94 @@ test("FmDecisions clears stale rows and surfaces an error on bad JSON or unknown
   }
 });
 
+test("FmDecisions keeps rejecting a control character in an id or option key on every refresh and before paste", async () => {
+  for (const ask of [
+    makeAsk({ id: "bad\nid" }),
+    makeAsk({ options: [{ key: "bad\nkey", label: "One" }] }),
+  ]) {
+    const app = await mountDecisions({ file: makeChatAsksJson([ask]) });
+    for (let i = 0; i < 4; i++) {
+      assert.ok(app.byId("decisions-load-failed"));
+      assert.equal(app.render().some((x) => x.id?.startsWith("decision-row-")), false);
+      app.byId("decisions-refresh").click({}, app.cx);
+      await app.flush();
+    }
+
+    const drafting = await mountDecisions({ files: [twoAsks(), makeChatAsksJson([ask])] });
+    startDraft(drafting);
+    await drafting.flush();
+    assert.deepEqual(drafting.commands, []);
+    assert.deepEqual(drafting.pastedLines, []);
+    drafting.press("r");
+    await drafting.flush();
+    assert.ok(drafting.byId("decisions-load-failed"));
+  }
+});
+
+test("FmDecisions treats an unreadable or invalid file as unknown in the detail page, and only a successful re-read as gone", async () => {
+  for (const bad of ["{corrupted", JSON.stringify({ schema: "fm-chat-asks.v99", asks: [] }), new Error("permission denied")]) {
+    const app = await mountDecisions({ files: [twoAsks(), bad, twoAsks(), makeChatAsksJson([])] });
+    app.press("1");
+    app.byId("decision-opt-B").click({}, app.cx);
+
+    app.press("r");
+    await app.flush();
+    assert.ok(app.byId("decisions-load-failed"));
+    assert.equal(app.byId("decision-gone"), undefined);
+    assert.doesNotMatch(app.byId("fm-decisions-root").text, /no longer waiting|First ask/);
+    assert.equal(app.byId("decision-draft-submit"), undefined);
+
+    app.press("r");
+    await app.flush();
+    assert.equal(app.byId("decisions-load-failed"), undefined);
+    assert.equal(app.byId("detail-ask-id")?.text, "ask-1");
+    assert.ok(app.byId("decision-draft-submit")?.click);
+
+    app.press("r");
+    await app.flush();
+    assert.equal(app.byId("decisions-load-failed"), undefined);
+    assert.match(app.byId("decision-gone")?.text ?? "", /no longer waiting/);
+  }
+});
+
+test("FmDecisions drafts a preset whose key is \"free\" and keeps it separate from a written reply", async () => {
+  const file = makeChatAsksJson([
+    makeAsk({
+      id: "ask-tier",
+      options: [{ key: "free", label: "Free tier" }, { key: "paid", label: "Paid tier" }],
+      recommended: "free",
+    }),
+  ]);
+
+  const preset = await mountDecisions({ file });
+  preset.press("1");
+  preset.byId("decision-opt-free").click({}, preset.cx);
+  assert.equal(preset.byId("decision-free-editor"), undefined);
+  preset.byId("decision-draft-submit").click({}, preset.cx);
+  await preset.flush();
+  assert.deepEqual(preset.pastedLines, ["[Chat answer] ask-tier: free Free tier "]);
+
+  const written = await mountDecisions({ file });
+  written.press("1");
+  written.byId("decision-opt-free").click({}, written.cx);
+  written.byId("decision-free-choice").click({}, written.cx);
+  assert.ok(written.byId("decision-free-editor"));
+  assert.equal(written.byId("decision-draft-submit")?.click, null);
+  written.typeFreeText("start free, review in a month");
+  written.byId("decision-draft-submit").click({}, written.cx);
+  await written.flush();
+  assert.deepEqual(written.pastedLines, ["[Chat answer] ask-tier: start free, review in a month "]);
+
+  const back = await mountDecisions({ file });
+  back.press("1");
+  back.byId("decision-free-choice").click({}, back.cx);
+  back.typeFreeText("unused words");
+  back.byId("decision-opt-free").click({}, back.cx);
+  back.byId("decision-draft-submit").click({}, back.cx);
+  await back.flush();
+  assert.deepEqual(back.pastedLines, ["[Chat answer] ask-tier: free Free tier "]);
+});
+
 test("FmDecisions watches state/ for chat-asks.json updates while ignoring unrelated state files", async () => {
   const first = makeChatAsksJson([makeAsk({ id: "ask-1", question: "Initial ask" })]);
   const second = makeChatAsksJson([makeAsk({ id: "ask-2", question: "Updated ask" })]);
@@ -683,7 +780,7 @@ test("FmDecisions handles multiline free text without inventing an option key, c
 
   const app = await mountDecisions({ file, storage, sharedState });
   app.press("2");
-  app.byId("decision-opt-free").click({}, app.cx);
+  app.byId("decision-free-choice").click({}, app.cx);
 
   // While editor is focused, pressing "1" must NOT jump to ask-1.
   app.typeFreeText("Line 1: keep the pilot flag\nLine 2: revisit after 2 days");
@@ -706,7 +803,7 @@ test("FmDecisions handles multiline free text without inventing an option key, c
   for (const popup of [reopened, fresh]) popup.press("2");
   assert.equal(reopened.byId("detail-ask-id")?.text, "ask-2");
   assert.deepEqual(presented(reopened), presented(fresh));
-  for (const popup of [reopened, fresh]) popup.byId("decision-opt-free").click({}, popup.cx);
+  for (const popup of [reopened, fresh]) popup.byId("decision-free-choice").click({}, popup.cx);
   assert.deepEqual(presented(reopened), presented(fresh));
   assert.equal(reopened.textareaState.value(), "");
 });
@@ -861,7 +958,7 @@ test("FmDecisions presents an updated ask as a fresh question with no inherited 
   const app = await mountDecisions({ files: [before, updated, updated] });
 
   app.press("1");
-  app.byId("decision-opt-free").click({}, app.cx);
+  app.byId("decision-free-choice").click({}, app.cx);
   app.typeFreeText("draft for old question");
 
   app.byId("decisions-refresh").click({}, app.cx);
@@ -915,7 +1012,7 @@ test("FmDecisions runs one draft at a time and blocks navigation and closing unt
   assert.equal(restore.reached, true);
   two.byId("decisions-close").click({}, two.cx);
   two.byId("decision-back").click({}, two.cx);
-  two.byId("decision-opt-free").click({}, two.cx);
+  two.byId("decision-free-choice").click({}, two.cx);
   for (const key of ["escape", "backspace", "2", "enter"]) two.press(key);
   assert.deepEqual(two.closedOverlays, []);
   assert.equal(two.byId("detail-ask-id")?.text, "ask-1");
@@ -967,7 +1064,7 @@ test("a draft that fails leaves the popup open and usable without pasting", asyn
 test("a reply changed while its draft is prepared is never pasted as it was", async () => {
   const choose = (option) => (app) => app.byId(`decision-opt-${option}`).click({}, app.cx);
   const write = (text) => (app) => {
-    choose("free")(app);
+    app.byId("decision-free-choice").click({}, app.cx);
     app.typeFreeText(text);
   };
   const leaveEditor = (app) => {
@@ -1047,7 +1144,7 @@ test("a draft never takes the keyboard from an editor opened before the paste", 
       execHandler: async (_cmd, args) => {
         if (args.join(" ").includes("fm-inbox.sh")) {
           app.press("2");
-          app.byId("decision-opt-free").click({}, app.cx);
+          app.byId("decision-free-choice").click({}, app.cx);
           app.textareaState.blur();
           app.view.handle.focus();
         }
@@ -1113,6 +1210,29 @@ test("an ask removed, updated, or invalidated in state/chat-asks.json before pas
   assert.match(broken.byId("decision-action-error")?.text ?? "", /Invalid JSON/);
   broken.press("backspace");
   assert.equal(broken.byId("decision-row-ask-1"), undefined, "stale rows cleared on pre-paste parse failure");
+
+  // A refresh that fails while the paste is being prepared reports the load error, not that the ask is gone.
+  for (const bad of ["{bad json", new Error("permission denied")]) {
+    let late;
+    let replaced = false;
+    late = await mountDecisions({
+      files: [twoAsks(), twoAsks(), bad],
+      execHandler: async (_cmd, args) => {
+        if (replaced || !args.join(" ").includes('"$1" | pbcopy')) return;
+        replaced = true;
+        late.watches.at(-1).trigger(["/fictional/firstmate/state/chat-asks.json"]);
+        await new Promise((r) => setImmediate(r));
+      },
+    });
+    startDraft(late);
+    await late.flush();
+    assert.deepEqual(late.pastedLines, []);
+    assert.deepEqual(late.closedOverlays, []);
+    assert.equal(late.clipboard(), "original clipboard");
+    const shown = late.byId("decision-action-error")?.text ?? "";
+    assert.match(shown, /Could not load chat questions, so nothing was drafted/);
+    assert.doesNotMatch(shown, /no longer waiting/);
+  }
 });
 
 test("an editor that stops being drawn returns modeled keyboard focus to the popup", async () => {
@@ -1120,7 +1240,7 @@ test("an editor that stops being drawn returns modeled keyboard focus to the pop
     files: [twoAsks(), makeChatAsksJson([makeAsk({ id: "ask-2", question: "Only second remains" })])],
   });
   app.press("1");
-  app.byId("decision-opt-free").click({}, app.cx);
+  app.byId("decision-free-choice").click({}, app.cx);
   app.typeFreeText("half a reply");
   app.byId("decisions-refresh").click({}, app.cx);
   await app.flush();
@@ -1173,7 +1293,7 @@ test("the popup runs the same clipboard, focus, and paste commands as the Board'
 test("a draft's own focused editor does not block drafting it", async () => {
   const app = await mountDecisions({ file: twoAsks() });
   app.press("1");
-  app.byId("decision-opt-free").click({}, app.cx);
+  app.byId("decision-free-choice").click({}, app.cx);
   app.typeFreeText("my words");
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();

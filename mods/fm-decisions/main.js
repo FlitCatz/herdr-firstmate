@@ -73,7 +73,7 @@ export default class FmDecisions extends View {
     /** @type {string | null} */
     this.cursorKey = null;
 
-    /** @type {Map<string, { choice: string, freeText: string }>} */
+    /** @type {Map<string, { free: boolean, choice: string, freeText: string }>} */
     this.draftInputs = new Map();
 
     this.editorFocused = false;
@@ -130,10 +130,10 @@ export default class FmDecisions extends View {
     if (!draft) {
       // No preselected preset option; when there are no preset options at all, open directly to free text.
       const hasOptions = (item?.options?.length ?? 0) > 0;
-      draft = { choice: hasOptions ? "" : "free", freeText: "" };
+      draft = { free: !hasOptions, choice: "", freeText: "" };
       this.draftInputs.set(askKey, draft);
-    } else if (!draft.choice && item && !(item.options?.length > 0)) {
-      draft.choice = "free";
+    } else if (item && !(item.options?.length > 0)) {
+      draft.free = true;
     }
     return draft;
   }
@@ -141,8 +141,8 @@ export default class FmDecisions extends View {
   enteredReplies() {
     return JSON.stringify(
       [...this.draftInputs]
-        .map(([askKey, { choice, freeText }]) => [askKey, choice, choice === "free" ? freeText : ""])
-        .filter(([, choice, text]) => choice !== "" && (choice !== "free" || text !== "")),
+        .map(([askKey, { free, choice, freeText }]) => [askKey, free, free ? freeText : choice])
+        .filter(([, , reply]) => reply !== ""),
     );
   }
 
@@ -302,15 +302,21 @@ export default class FmDecisions extends View {
     cx.notify();
   }
 
-  selectChoice(askKey, choice, cx) {
+  selectOption(askKey, choice, cx) {
     if (this.pasting) return;
     const draft = this.ensureDraftInput(askKey);
+    draft.free = false;
     draft.choice = choice;
-    if (choice === "free") {
-      this.replyInput.focus();
-    } else {
-      this.releaseEditor();
-    }
+    this.releaseEditor();
+    cx.notify();
+  }
+
+  selectFreeText(askKey, cx) {
+    if (this.pasting) return;
+    const draft = this.ensureDraftInput(askKey);
+    draft.free = true;
+    draft.choice = "";
+    this.replyInput.focus();
     cx.notify();
   }
 
@@ -440,6 +446,7 @@ export default class FmDecisions extends View {
     const { askKey, id } = item;
     const draft = this.ensureDraftInput(askKey, item);
     const formatted = formatChatAnswerDraft(id, {
+      free: draft.free,
       choice: draft.choice,
       options: item.options ?? [],
       freeText: draft.freeText,
@@ -458,6 +465,7 @@ export default class FmDecisions extends View {
 
     const assertSafe = ({ requirePopupFocus = false } = {}) => {
       if (this.closed) throw new Error("The popup closed, so nothing was drafted.");
+      if (this.error) throw new Error(`Could not load chat questions, so nothing was drafted: ${this.error}`);
       if (!this.items.some((x) => x.askKey === askKey)) {
         throw new Error("This question changed or is no longer waiting in chat, so nothing was drafted.");
       }
@@ -477,16 +485,14 @@ export default class FmDecisions extends View {
         if (!terminal) {
           throw new Error("Could not find the live Firstmate terminal; nothing was drafted.");
         }
-        let loaded;
         try {
-          loaded = await this.loadAsks();
+          const loaded = await this.loadAsks();
+          if (this.closed) return;
+          this.applyAsks(loaded);
         } catch (e) {
           if (this.closed) return;
           this.applyLoadError(e);
-          throw e;
         }
-        if (this.closed) return;
-        this.applyAsks(loaded);
         assertSafe({ requirePopupFocus: true });
         const cleanupError = await this.pasteToFirstmate(terminal, formatted.terminalLine, cx, assertSafe);
         if (this.closed) return;
@@ -719,6 +725,24 @@ export default class FmDecisions extends View {
       .child(text);
   }
 
+  renderLoadFailed(t) {
+    return v_flex()
+      .id("decisions-load-failed")
+      .gap(4)
+      .p(16)
+      .rounded(8)
+      .bg(t.surface)
+      .border(1)
+      .border_color(t.border)
+      .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Could not load chat questions"))
+      .child(
+        div()
+          .text_size(12.5)
+          .text_color(t.muted)
+          .child("Resolve the state/chat-asks.json error above and click Refresh."),
+      );
+  }
+
   renderListRow(item, index, t) {
     const num = index + 1;
     const active = this.cursorKey === item.askKey;
@@ -878,23 +902,7 @@ export default class FmDecisions extends View {
           .child("Loading chat questions…"),
       );
     } else if (this.error) {
-      body.child(
-        v_flex()
-          .id("decisions-load-failed")
-          .gap(4)
-          .p(16)
-          .rounded(8)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
-          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Could not load chat questions"))
-          .child(
-            div()
-              .text_size(12.5)
-              .text_color(t.muted)
-              .child("Resolve the state/chat-asks.json error above and click Refresh."),
-          ),
-      );
+      body.child(this.renderLoadFailed(t));
     } else if (!this.items.length) {
       body.child(
         v_flex()
@@ -985,10 +993,16 @@ export default class FmDecisions extends View {
           .font_family(DATA_FONT)
           .text_size(11)
           .text_color(t.dim)
-          .child(item ? `#${idx + 1} of ${this.items.length} · Backspace` : "Changed or no longer waiting"),
+          .child(
+            this.error
+              ? "Could not load"
+              : item
+                ? `#${idx + 1} of ${this.items.length} · Backspace`
+                : "Changed or no longer waiting",
+          ),
       );
 
-    // If the selected ask left state/chat-asks.json (answered, updated, or invalid file),
+    // If the selected ask left state/chat-asks.json (answered or updated) or the file could not be loaded,
     // never silently swap to another ask under the user.
     if (!item) {
       const missingBody = v_flex()
@@ -1001,21 +1015,23 @@ export default class FmDecisions extends View {
         .py(16)
         .gap(12)
         .child(
-          v_flex()
-            .id("decision-gone")
-            .gap(6)
-            .p(16)
-            .rounded(8)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.border)
-            .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Question changed or is no longer waiting"))
-            .child(
-              div()
-                .text_size(12.5)
-                .text_color(t.muted)
-                .child("This question was updated or is no longer waiting in chat. Return to the list to inspect current questions."),
-            ),
+          this.error
+            ? this.renderLoadFailed(t)
+            : v_flex()
+                .id("decision-gone")
+                .gap(6)
+                .p(16)
+                .rounded(8)
+                .bg(t.surface)
+                .border(1)
+                .border_color(t.border)
+                .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Question changed or is no longer waiting"))
+                .child(
+                  div()
+                    .text_size(12.5)
+                    .text_color(t.muted)
+                    .child("This question was updated or is no longer waiting in chat. Return to the list to inspect current questions."),
+                ),
         );
 
       return v_flex().id("decisions-detail-view").flex_1().min_h(0).child(backBar).child(missingBody);
@@ -1024,6 +1040,7 @@ export default class FmDecisions extends View {
     const draft = this.ensureDraftInput(item.askKey, item);
     const options = item.options ?? [];
     const canDraft = !this.drafting && formatChatAnswerDraft(item.id, {
+      free: draft.free,
       choice: draft.choice,
       options,
       freeText: draft.freeText,
@@ -1137,7 +1154,7 @@ export default class FmDecisions extends View {
           .gap(6)
           .children(
             options.map((opt) => {
-              const selected = draft.choice === opt.key;
+              const selected = !draft.free && draft.choice === opt.key;
               return h_flex()
                 .id(`decision-opt-${opt.key}`)
                 .gap(10)
@@ -1151,7 +1168,7 @@ export default class FmDecisions extends View {
                 .cursor_pointer()
                 .role("radio_button")
                 .hover((s) => (selected ? s : s.bg(t.hover)))
-                .on_click((_e, cx) => this.selectChoice(item.askKey, opt.key, cx))
+                .on_click((_e, cx) => this.selectOption(item.askKey, opt.key, cx))
                 .child(
                   div()
                     .flex_none()
@@ -1189,7 +1206,7 @@ export default class FmDecisions extends View {
       );
     }
 
-    const freeSelected = draft.choice === "free";
+    const freeSelected = draft.free;
     formSection.child(
       v_flex()
         .id("decision-free-wrap")
@@ -1197,7 +1214,7 @@ export default class FmDecisions extends View {
         .when(options.length > 0, (el) =>
           el.child(
             h_flex()
-              .id("decision-opt-free")
+              .id("decision-free-choice")
               .gap(10)
               .px(10)
               .py(7)
@@ -1209,7 +1226,7 @@ export default class FmDecisions extends View {
               .cursor_pointer()
               .role("radio_button")
               .hover((s) => (freeSelected ? s : s.bg(t.hover)))
-              .on_click((_e, cx) => this.selectChoice(item.askKey, "free", cx))
+              .on_click((_e, cx) => this.selectFreeText(item.askKey, cx))
               .child(
                 div()
                   .flex_none()

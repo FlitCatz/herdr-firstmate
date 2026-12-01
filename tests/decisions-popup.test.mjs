@@ -463,12 +463,12 @@ async function mountDecisions({
     flush,
     render: () => collectDrawn(view.render()),
     clipboard: () => clipboardContent,
-    keyDown: (key, modifiers = {}) => {
+    keyDown: (key, modifiers = {}, extra = {}) => {
       if (keyboard === "dialog") return;
       if (!["popup", "editor"].includes(keyboard)) { terminalKeys.push(key); return; }
-      collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyDown({ key, modifiers }, cx);
+      collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyDown({ key, modifiers, ...extra }, cx);
     },
-    press(key, modifiers = {}) { this.keyDown(key, modifiers); },
+    press(key, modifiers = {}, extra = {}) { this.keyDown(key, modifiers, extra); },
     terminalKeys,
     keyboard: () => keyboard,
     setPaneTerminal: (t) => { paneTerminal = t; },
@@ -1435,4 +1435,185 @@ test("FmDecisions distinguishes an inserted draft whose clipboard cleanup failed
   assert.deepEqual(rejected.closedOverlays, []);
   assert.match(rejected.byId("decision-action-error")?.text ?? "", /Could not copy the reply draft/);
   assert.ok(rejected.byId("decision-draft-submit")?.click, "the draft can be tried again");
+});
+
+test("handlePopupKey handles detail option letters, Shift+R/J/K exceptions, choice navigation, Enter draft/held-repeat, and editor isolation", () => {
+  const items = [
+    {
+      askKey: "ask-key-1",
+      id: "ask-1",
+      options: [
+        { key: "A", label: "Alpha" },
+        { key: "R", label: "Retry" },
+        { key: "J", label: "Join" },
+        { key: "K", label: "Keep" },
+      ],
+    },
+    { askKey: "ask-key-2", id: "ask-2", options: [] },
+  ];
+  const detail = { view: "detail", cursorKey: "ask-key-1", selectedKey: "ask-key-1" };
+
+  // Plain letters select displayed options except r/j/k.
+  assert.deepEqual(handlePopupKey(detail, { key: "a", modifiers: {} }, items, { editorFocused: false }), { action: "select-option", key: "A" });
+  assert.deepEqual(handlePopupKey(detail, { key: "z", modifiers: {} }, items, { editorFocused: false }), { action: "pass" });
+
+  // Plain r refreshes; plain j/k and Up/Down move choice.
+  assert.deepEqual(handlePopupKey(detail, { key: "r", modifiers: {} }, items, { editorFocused: false }), { action: "refresh" });
+  assert.deepEqual(handlePopupKey(detail, { key: "j", modifiers: {} }, items, { editorFocused: false }), { action: "move-choice", delta: 1 });
+  assert.deepEqual(handlePopupKey(detail, { key: "down", modifiers: {} }, items, { editorFocused: false }), { action: "move-choice", delta: 1 });
+  assert.deepEqual(handlePopupKey(detail, { key: "k", modifiers: {} }, items, { editorFocused: false }), { action: "move-choice", delta: -1 });
+  assert.deepEqual(handlePopupKey(detail, { key: "up", modifiers: {} }, items, { editorFocused: false }), { action: "move-choice", delta: -1 });
+
+  // Shift+r/j/k choose options R/J/K only when those options exist.
+  assert.deepEqual(handlePopupKey(detail, { key: "r", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "select-option", key: "R" });
+  assert.deepEqual(handlePopupKey(detail, { key: "j", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "select-option", key: "J" });
+  assert.deepEqual(handlePopupKey(detail, { key: "k", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "select-option", key: "K" });
+  const noRjkDetail = { view: "detail", cursorKey: "ask-key-2", selectedKey: "ask-key-2" };
+  assert.deepEqual(handlePopupKey(noRjkDetail, { key: "r", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "pass" });
+
+  // Enter drafts in detail view, ignores held key repeats, and preserves 1-9/Backspace/Esc.
+  assert.deepEqual(handlePopupKey(detail, { key: "enter", modifiers: {} }, items, { editorFocused: false }), { action: "submit-detail" });
+  assert.deepEqual(handlePopupKey(detail, { key: "enter", modifiers: {}, is_held: true }, items, { editorFocused: false }), { action: "noop" });
+  assert.deepEqual(handlePopupKey(detail, { key: "enter", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "pass" });
+  assert.deepEqual(handlePopupKey({ view: "list", cursorKey: "ask-key-1", selectedKey: null }, { key: "enter", modifiers: {}, is_held: true }, items, { editorFocused: false }), { action: "noop" });
+  assert.deepEqual(handlePopupKey(detail, { key: "2", modifiers: {} }, items, { editorFocused: false }), { action: "open-detail", key: "ask-key-2" });
+  assert.deepEqual(handlePopupKey(detail, { key: "backspace", modifiers: {} }, items, { editorFocused: false }), { action: "back" });
+  assert.deepEqual(handlePopupKey(detail, { key: "escape", modifiers: {} }, items, { editorFocused: false }), { action: "close" });
+
+  // Inside the free-text editor, everything except Escape passes through.
+  for (const ev of [
+    { key: "a", modifiers: {} },
+    { key: "r", modifiers: {} },
+    { key: "r", modifiers: { shift: true } },
+    { key: "j", modifiers: {} },
+    { key: "k", modifiers: {} },
+    { key: "down", modifiers: {} },
+    { key: "enter", modifiers: {} },
+    { key: "1", modifiers: {} },
+    { key: "backspace", modifiers: {} },
+  ]) {
+    assert.deepEqual(handlePopupKey(detail, ev, items, { editorFocused: true }), { action: "pass" });
+  }
+  assert.deepEqual(handlePopupKey(detail, { key: "escape", modifiers: {} }, items, { editorFocused: true }), { action: "close" });
+});
+
+test("FmDecisions detail keyboard flow selects options by letter, respects Shift+R/J/K, navigates choices, and drafts on Enter without sending", async () => {
+  const file = makeChatAsksJson([
+    makeAsk({
+      id: "ask-rjk",
+      question: "Which fallback strategy should run?",
+      options: [
+        { key: "A", label: "Abort immediately" },
+        { key: "R", label: "Retry with backoff" },
+        { key: "J", label: "Join active job" },
+        { key: "K", label: "Keep cached result" },
+      ],
+      recommended: "R",
+    }),
+    makeAsk({ id: "ask-second", question: "Second waiting question?", options: [] }),
+  ]);
+
+  const app = await mountDecisions({ file });
+  app.press("1");
+  const hint = app.byId("decision-detail-hint")?.text ?? "";
+  assert.match(hint, /Shift\+R\/J\/K/);
+  assert.match(hint, /j\/k/);
+  assert.match(hint, /Enter Draft/);
+
+  // Plain 'a' chooses option A without focusing the free-text editor.
+  app.press("a");
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "A");
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).free, false);
+  assert.equal(app.view.editorFocused, false);
+
+  // Plain 'r' refreshes instead of selecting option R.
+  const readsBefore = app.readCalls.length;
+  app.press("r");
+  await app.flush();
+  assert.equal(app.readCalls.length, readsBefore + 1);
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "A");
+
+  // Shift+r, Shift+j, Shift+k choose options R, J, K.
+  app.press("r", { shift: true });
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "R");
+  app.press("j", { shift: true });
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "J");
+  app.press("k", { shift: true });
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "K");
+
+  // Plain j/k and Down/Up step across options and the free-text row without trapping focus in the editor.
+  app.press("down");
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).free, true);
+  assert.equal(app.view.editorFocused, false);
+  // Enter on an empty free-text row focuses the editor instead of drafting or failing.
+  app.press("enter");
+  assert.equal(app.view.editorFocused, true);
+  assert.deepEqual(app.pastedLines, []);
+  // While editor is focused, letter/nav/number/Enter keys do not steal focus or draft.
+  app.press("a");
+  app.press("r");
+  app.press("2");
+  app.press("enter");
+  assert.equal(app.view.selectedKey, app.view.items[0].askKey);
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).free, true);
+  assert.deepEqual(app.pastedLines, []);
+
+  // Clicking an option releases editor focus; k/Up moves back up to J, then Enter drafts via the existing draft-only path.
+  app.byId("decision-opt-K").click({}, app.cx);
+  assert.equal(app.view.editorFocused, false);
+  app.press("k");
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "J");
+  app.press("up");
+  assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "R");
+
+  // Held Enter repeat is swallowed and does not trigger drafting.
+  app.press("enter", {}, { is_held: true });
+  await app.flush();
+  assert.deepEqual(app.pastedLines, []);
+
+  // Normal Enter invokes draftReply without sending Enter to the terminal.
+  app.press("enter");
+  await app.flush();
+  assert.deepEqual(app.pastedLines, ["[Chat answer] ask-rjk: R Retry with backoff "]);
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+  assert.equal(app.commands.some((c) => c.name === "terminal.send"), false);
+  assert.deepEqual(app.terminalKeys, []);
+});
+
+test("FmDecisions swallows repeated or held Enter while drafting/pasting so Enter never double-drafts", async () => {
+  let releaseCopy;
+  const copyGate = new Promise((r) => { releaseCopy = r; });
+  const app = await mountDecisions({
+    file: makeChatAsksJson([makeAsk({ id: "ask-enter-repeat" })]),
+    agentFocusMovesKeyboard: false,
+    execHandler: async (_cmd, args) => {
+      if (args.join(" ").includes('"$1" | pbcopy')) {
+        await copyGate;
+      }
+      return undefined;
+    },
+  });
+  app.press("1");
+  app.press("a");
+  app.press("enter");
+  // Repeat and held Enter presses while drafting/pasting are swallowed.
+  app.press("enter");
+  app.press("enter", {}, { is_held: true });
+  releaseCopy();
+  await app.flush();
+  assert.deepEqual(app.pastedLines, ["[Chat answer] ask-enter-repeat: A Inline cell editor "]);
+  assert.equal(app.commands.filter((c) => c.name === "terminal.paste").length, 1);
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+});
+
+test("FmDecisions detail 1-9, Backspace, and Esc shortcuts remain intact outside the editor", async () => {
+  const app = await mountDecisions({ file: twoAsks() });
+  app.press("1");
+  assert.equal(app.byId("detail-ask-id")?.text, "ask-1");
+  app.press("2");
+  assert.equal(app.byId("detail-ask-id")?.text, "ask-2");
+  app.press("backspace");
+  assert.ok(app.byId("decisions-list-view"));
+  app.press("escape");
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });

@@ -166,17 +166,24 @@ export function formatChatAnswerDraft(askId, { free, choice, options = [], freeT
   return draft(`${opt.key} ${opt.label}`);
 }
 
+const RESERVED_DETAIL_PLAIN_KEYS = new Set(["r", "j", "k"]);
+
 /**
  * Keyboard navigation state transitions for the List-first popup.
  * Numbers 1-9 are navigation shortcuts only and are disabled whenever the free-text editor holds focus.
+ * In detail view outside the editor, plain single letters choose displayed options except r/j/k, which
+ * refresh or move choices while Shift+r/j/k select options keyed R/J/K; Enter drafts without sending
+ * and ignores held key repeats (`is_held`).
  * @param {{ view: "list" | "detail", cursorKey: string | null, selectedKey: string | null }} state
- * @param {{ key?: string, modifiers?: { control?: boolean, platform?: boolean, alt?: boolean, shift?: boolean } }} event
- * @param {{ askKey: string }[]} items
+ * @param {{ key?: string, is_held?: boolean, modifiers?: { control?: boolean, platform?: boolean, alt?: boolean, shift?: boolean } }} event
+ * @param {{ askKey: string, options?: { key: string, label: string }[] }[]} items
  * @param {{ editorFocused: boolean }} opts
  */
 export function handlePopupKey(state, event, items, { editorFocused }) {
   const key = event?.key ?? "";
+  const lower = key.toLowerCase();
   const mod = event?.modifiers ?? {};
+  const isHeld = Boolean(event?.is_held);
   if (key === "escape") return { action: "close" };
   if (editorFocused) return { action: "pass" };
   if (mod.control || mod.platform || mod.alt) return { action: "pass" };
@@ -188,30 +195,43 @@ export function handlePopupKey(state, event, items, { editorFocused }) {
   }
 
   if (state.view === "list") {
-    if (key === "j" || key === "down") {
+    if ((lower === "j" && !mod.shift) || key === "down") {
       if (!items.length) return { action: "noop" };
       const idx = items.findIndex((x) => x.askKey === state.cursorKey);
       const nextIdx = idx < 0 ? 0 : Math.min(items.length - 1, idx + 1);
       return { action: "move-cursor", key: items[nextIdx].askKey };
     }
-    if (key === "k" || key === "up") {
+    if ((lower === "k" && !mod.shift) || key === "up") {
       if (!items.length) return { action: "noop" };
       const idx = items.findIndex((x) => x.askKey === state.cursorKey);
       const nextIdx = idx < 0 ? items.length - 1 : Math.max(0, idx - 1);
       return { action: "move-cursor", key: items[nextIdx].askKey };
     }
-    if (key === "enter") {
-      if (!items.length) return { action: "noop" };
+    if (key === "enter" && !mod.shift) {
+      if (isHeld || !items.length) return { action: "noop" };
       const target = items.find((x) => x.askKey === state.cursorKey) ?? items[0];
       return { action: "open-detail", key: target.askKey };
     }
-    if (key === "r" && !mod.shift) return { action: "refresh" };
+    if (lower === "r" && !mod.shift) return { action: "refresh" };
     return { action: "pass" };
   }
 
   if (state.view === "detail") {
     if (key === "backspace" || key === "left") return { action: "back" };
-    if (key === "r" && !mod.shift) return { action: "refresh" };
+    if (lower === "r" && !mod.shift) return { action: "refresh" };
+    if ((lower === "j" && !mod.shift) || key === "down") return { action: "move-choice", delta: 1 };
+    if ((lower === "k" && !mod.shift) || key === "up") return { action: "move-choice", delta: -1 };
+    if (key === "enter" && !mod.shift) return isHeld ? { action: "noop" } : { action: "submit-detail" };
+    if (/^[a-z]$/.test(lower)) {
+      if (RESERVED_DETAIL_PLAIN_KEYS.has(lower) && !mod.shift) return { action: "pass" };
+      const current = items.find((x) => x.askKey === state.selectedKey);
+      const options = current?.options ?? [];
+      const preferredKey = mod.shift ? lower.toUpperCase() : lower;
+      const match =
+        options.find((o) => o.key === preferredKey) ??
+        options.find((o) => o.key.toLowerCase() === lower);
+      if (match) return { action: "select-option", key: match.key };
+    }
   }
   return { action: "pass" };
 }

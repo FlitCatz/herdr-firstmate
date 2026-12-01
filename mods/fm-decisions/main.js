@@ -292,6 +292,7 @@ export default class FmDecisions extends View {
   selectOption(askKey, choice, cx) {
     if (this.pasting) return;
     const draft = this.draftInputs.get(askKey);
+    if (!draft) return;
     draft.free = false;
     draft.choice = choice;
     this.releaseEditor();
@@ -301,10 +302,54 @@ export default class FmDecisions extends View {
   selectFreeText(askKey, cx) {
     if (this.pasting) return;
     const draft = this.draftInputs.get(askKey);
+    if (!draft) return;
     draft.free = true;
     draft.choice = "";
     this.replyInput.focus();
     cx.notify();
+  }
+
+  moveChoice(delta, cx) {
+    if (this.pasting) return;
+    const item = this.items.find((x) => x.askKey === this.selectedKey);
+    if (!item) return;
+    const draft = this.draftInputs.get(item.askKey);
+    if (!draft) return;
+    const options = item.options ?? [];
+    const choices = [...options.map((opt) => ({ free: false, choice: opt.key })), { free: true, choice: "" }];
+    const curIdx = draft.free ? options.length : options.findIndex((opt) => opt.key === draft.choice);
+    const nextIdx =
+      curIdx < 0
+        ? delta > 0
+          ? 0
+          : choices.length - 1
+        : Math.max(0, Math.min(choices.length - 1, curIdx + delta));
+    const next = choices[nextIdx];
+    draft.free = next.free;
+    draft.choice = next.choice;
+    // Keep keyboard focus on the popup while stepping through choices so k/Up can move back off the free-text row.
+    this.releaseEditor();
+    cx.notify();
+  }
+
+  submitDetail(cx) {
+    if (this.drafting || this.pasting) return;
+    const item = this.items.find((x) => x.askKey === this.selectedKey);
+    if (!item) return;
+    const draft = this.draftInputs.get(item.askKey);
+    if (!draft) return;
+    const formatted = formatChatAnswerDraft(item.id, {
+      free: draft.free,
+      choice: draft.choice,
+      options: item.options ?? [],
+      freeText: draft.freeText,
+    });
+    if (formatted.ok) {
+      this.draftReply(item, cx);
+    } else if (draft.free) {
+      this.replyInput.focus();
+      cx.notify();
+    }
   }
 
   // Popup-local mirror of fm-board's verified live Firstmate terminal lookup (lock + hc + ps).
@@ -515,6 +560,12 @@ export default class FmDecisions extends View {
     } else if (res.action === "move-cursor") {
       this.moveCursor(res.key);
       cx.notify();
+    } else if (res.action === "move-choice") {
+      this.moveChoice(res.delta, cx);
+    } else if (res.action === "select-option") {
+      if (this.selectedKey) this.selectOption(this.selectedKey, res.key, cx);
+    } else if (res.action === "submit-detail") {
+      this.submitDetail(cx);
     } else if (res.action === "back") {
       this.goBack(cx);
     } else if (res.action === "refresh") {
@@ -1255,6 +1306,10 @@ export default class FmDecisions extends View {
 
     sheet.child(formSection);
 
+    const detailHint = options.length
+      ? "A–Z Choose (Shift+R/J/K for R/J/K) · j/k ↑/↓ Move · Enter Draft · r Refresh · Backspace · Esc"
+      : "Enter Edit/Draft · r Refresh · Backspace · Esc";
+
     const detailFooter = h_flex()
       .id("decision-detail-footer")
       .flex_none()
@@ -1267,13 +1322,25 @@ export default class FmDecisions extends View {
       .border_t(1)
       .border_color(t.border)
       .child(
-        div()
+        v_flex()
           .flex_1()
           .min_w(0)
-          .font_family(DATA_FONT)
-          .text_size(10.5)
-          .text_color(t.dim)
-          .child(`Drafts unsent [Chat answer] for ${item.id} · never presses Enter or merges`),
+          .gap(2)
+          .child(
+            div()
+              .font_family(DATA_FONT)
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(`Drafts unsent [Chat answer] for ${item.id} · never presses Enter or merges`),
+          )
+          .child(
+            div()
+              .id("decision-detail-hint")
+              .font_family(DATA_FONT)
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(detailHint),
+          ),
       )
       .child(
         this.button("decision-draft-submit", this.drafting ? "Drafting…" : "Draft reply", t, (cx) => this.draftReply(item, cx), {

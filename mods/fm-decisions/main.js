@@ -56,7 +56,7 @@ export default class FmDecisions extends View {
     this.loading = false;
     this.pendingRefresh = false;
     this.lastRefresh = 0;
-    this.updated = "";
+    this.updatedAt = "";
     this.error = null;
     this.draftError = "";
     this.drafting = false;
@@ -180,9 +180,9 @@ export default class FmDecisions extends View {
     return parsed;
   }
 
-  applyAsks({ asks, updated }) {
+  applyAsks({ asks, updatedAt }) {
     this.items = asks;
-    this.updated = updated ?? "";
+    this.updatedAt = updatedAt ?? "";
     this.loaded = true;
     this.error = null;
 
@@ -198,7 +198,7 @@ export default class FmDecisions extends View {
   // On bad JSON, unknown schema, or read error, clear rows so stale asks are never shown.
   applyLoadError(e) {
     this.items = [];
-    this.updated = "";
+    this.updatedAt = "";
     this.loaded = true;
     this.error = String(e?.message ?? e);
     this.cursorKey = null;
@@ -580,13 +580,13 @@ export default class FmDecisions extends View {
           border: t.ansi1 + "55",
           strong: true,
         })
-      : this.updated
+      : this.updatedAt
         ? div()
             .id("decisions-updated")
             .font_family(DATA_FONT)
             .text_size(10.5)
             .text_color(t.dim)
-            .child(`Updated ${koreaTime(this.updated)}`)
+            .child(`Updated ${koreaTime(this.updatedAt)}`)
         : null;
 
     return h_flex()

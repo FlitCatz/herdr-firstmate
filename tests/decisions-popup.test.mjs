@@ -29,8 +29,8 @@ function makeAsk(overrides = {}) {
   };
 }
 
-function makeChatAsksJson(asks, { schema = "fm-chat-asks.v1", updated = "2026-12-01T03:00:00Z" } = {}) {
-  return JSON.stringify({ schema, updated, asks });
+function makeChatAsksJson(asks, { schema = "fm-chat-asks.v1", updated_at = "2026-12-01T03:00:00Z" } = {}) {
+  return JSON.stringify({ schema, updated_at, asks });
 }
 
 test("resolveHomeFromLayout locates fm-board home prop without requiring a separate layout block", () => {
@@ -53,12 +53,15 @@ test("resolveHomeFromLayout locates fm-board home prop without requiring a separ
   assert.equal(resolveHomeFromLayout(null), "");
 });
 
-test("parseChatAsks preserves exact file order, supports optional fields, handles missing/empty files, and rejects invalid data", () => {
-  // Missing or blank file is an empty waiting list, not an error.
-  assert.deepEqual(parseChatAsks(null), { ok: true, asks: [], updated: "" });
-  assert.deepEqual(parseChatAsks(""), { ok: true, asks: [], updated: "" });
-  assert.deepEqual(parseChatAsks("   \n\t "), { ok: true, asks: [], updated: "" });
-  assert.deepEqual(parseChatAsks(makeChatAsksJson([])), { ok: true, asks: [], updated: "2026-12-01T03:00:00Z" });
+test("parseChatAsks preserves exact file order, reads updated_at without aliasing updated, handles missing/empty asks, and rejects blank or invalid files", () => {
+  // Missing file (null from Herdr readTextFile) or valid empty asks list is an empty waiting list.
+  assert.deepEqual(parseChatAsks(null), { ok: true, asks: [], updatedAt: "" });
+  assert.deepEqual(parseChatAsks(makeChatAsksJson([])), { ok: true, asks: [], updatedAt: "2026-12-01T03:00:00Z" });
+  // Only updated_at is read; an unrelated updated field is not aliased.
+  assert.deepEqual(
+    parseChatAsks(JSON.stringify({ schema: "fm-chat-asks.v1", updated: "2026-12-01T03:00:00Z", asks: [] })),
+    { ok: true, asks: [], updatedAt: "" },
+  );
 
   // Preserves exact file order (never sorts by id or question) and handles optional fields cleanly.
   const parsed = parseChatAsks(makeChatAsksJson([
@@ -83,14 +86,16 @@ test("parseChatAsks preserves exact file order, supports optional fields, handle
   assert.notEqual(baseKey, rewordedKey);
   assert.notEqual(baseKey, changedOptKey);
 
-  // Bad JSON, wrong schema, malformed structure, or duplicate ids return ok: false.
+  // Existing blank/whitespace-only files, bad JSON, wrong schema, malformed structure, or duplicate ids return ok: false.
   for (const bad of [
+    "",
+    "   \n\t ",
     "{not valid json",
     "[]",
     JSON.stringify({ schema: "fm-chat-asks.v2", asks: [] }),
     JSON.stringify({ asks: [] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: "nope" }),
-    JSON.stringify({ schema: "fm-chat-asks.v1", updated: 123, asks: [] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", updated_at: 123, asks: [] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: [null] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "", question: "Missing id" }] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "bad\nid", question: "Control char id" }] }),
@@ -511,11 +516,26 @@ test("FmDecisions skips side effects in checking() mode and cleans up state watc
   assert.equal(live.isTextareaReleased(), true);
 });
 
-test("FmDecisions shows 'No question is waiting in chat' for missing or empty chat-asks.json", async () => {
-  for (const file of [null, "", "   \n", makeChatAsksJson([])]) {
-    const app = await mountDecisions({ file });
-    assert.equal(app.byId("decisions-error-banner"), undefined);
-    assert.match(app.byId("decisions-empty")?.text ?? "", /No question is waiting in chat/);
+test("FmDecisions shows 'No question is waiting in chat' for missing file or valid empty asks list, and renders updated_at in the header", async () => {
+  const missing = await mountDecisions({ file: null });
+  assert.equal(missing.byId("decisions-error-banner"), undefined);
+  assert.equal(missing.byId("decisions-updated"), undefined);
+  assert.match(missing.byId("decisions-empty")?.text ?? "", /No question is waiting in chat/);
+
+  const emptyValid = await mountDecisions({ file: makeChatAsksJson([], { updated_at: "2026-12-01T03:00:00Z" }) });
+  assert.equal(emptyValid.byId("decisions-error-banner"), undefined);
+  assert.equal(emptyValid.byId("decisions-updated")?.text, "Updated 12:00:00");
+  assert.match(emptyValid.byId("decisions-empty")?.text ?? "", /No question is waiting in chat/);
+
+  const withAsk = await mountDecisions({ file: makeChatAsksJson([makeAsk()], { updated_at: "2026-12-01T04:15:30Z" }) });
+  assert.equal(withAsk.byId("decisions-updated")?.text, "Updated 13:15:30");
+
+  // An existing blank or whitespace-only file is invalid JSON, not an empty list.
+  for (const blank of ["", "   \n"]) {
+    const app = await mountDecisions({ file: blank });
+    assert.match(app.byId("decisions-error-banner")?.text ?? "", /Invalid JSON/i);
+    assert.ok(app.byId("decisions-load-failed"));
+    assert.equal(app.byId("decisions-empty"), undefined);
   }
 });
 
@@ -531,8 +551,8 @@ test("FmDecisions clears stale rows and surfaces an error on bad JSON or unknown
   assert.ok(initialBad.byId("decisions-load-failed"));
   assert.equal(initialBad.byId("decisions-empty"), undefined);
 
-  // Subsequent bad JSON or unknown schema clears prior rows completely (no stale rows!).
-  for (const bad of ["{corrupted", JSON.stringify({ schema: "fm-chat-asks.v99", asks: [] })]) {
+  // Subsequent blank file, bad JSON, or unknown schema clears prior rows completely (no stale rows!).
+  for (const bad of ["", "   \n", "{corrupted", JSON.stringify({ schema: "fm-chat-asks.v99", asks: [] })]) {
     const app = await mountDecisions({ files: [valid, bad, valid] });
     assert.ok(app.byId("decision-row-ask-1"));
     assert.ok(app.byId("decision-row-ask-2"));

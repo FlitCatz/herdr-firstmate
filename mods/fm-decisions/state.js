@@ -39,19 +39,17 @@ function isPlainObject(value) {
 
 /**
  * Parses `<home>/state/chat-asks.json` (`fm-chat-asks.v1`), preserving exact file order.
- * Missing or blank file is treated as an empty waiting list (not an error); malformed JSON,
+ * A missing file (`null` from Herdr's `readTextFile`) or valid empty `asks` list is treated as an
+ * empty waiting list (not an error); an existing blank/whitespace-only file, malformed JSON,
  * unknown schema, or invalid ask entries return `{ ok: false, error }` so callers clear stale rows.
  * @param {string | null | undefined} raw
  */
 export function parseChatAsks(raw) {
   if (raw === null || raw === undefined) {
-    return { ok: true, asks: [], updated: "" };
+    return { ok: true, asks: [], updatedAt: "" };
   }
   if (typeof raw !== "string") {
     return { ok: false, error: "Could not read state/chat-asks.json as text" };
-  }
-  if (!raw.trim()) {
-    return { ok: true, asks: [], updated: "" };
   }
 
   let data;
@@ -70,10 +68,10 @@ export function parseChatAsks(raw) {
   if (!Array.isArray(data.asks)) {
     return { ok: false, error: "Expected an asks array in state/chat-asks.json" };
   }
-  if (data.updated !== undefined && data.updated !== null && typeof data.updated !== "string") {
-    return { ok: false, error: "Expected updated to be a string in state/chat-asks.json" };
+  if (data.updated_at !== undefined && data.updated_at !== null && typeof data.updated_at !== "string") {
+    return { ok: false, error: "Expected updated_at to be a string in state/chat-asks.json" };
   }
-  const updated = typeof data.updated === "string" ? data.updated.trim() : "";
+  const updatedAt = typeof data.updated_at === "string" ? data.updated_at.trim() : "";
 
   const asks = [];
   const seenIds = new Set();
@@ -141,7 +139,7 @@ export function parseChatAsks(raw) {
     });
   }
 
-  return { ok: true, asks, updated };
+  return { ok: true, asks, updatedAt };
 }
 
 /**

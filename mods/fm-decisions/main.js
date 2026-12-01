@@ -35,12 +35,13 @@ const DATA_FONT = "Geist Mono";
 const MIN_GAP_MS = 1000;
 const REFRESH_FALLBACK_MS = 30000;
 const REFRESH_TIMEOUT_MS = 15000;
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
 const IMAGE_OR_FILE_CLIPBOARD_TYPE = /picture|PNG|TIFF|JPEG|GIF|PDF|BMP|jp2|heic|8BPS|icns|RTFD|furl|file|alias|«class fss »/i;
 
-function koreaTime(iso) {
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return iso;
-  return new Date(ms + 9 * 3600 * 1000).toISOString().slice(11, 19);
+function koreaDateTime(iso) {
+  const ms = ISO_TIMESTAMP.test(iso) ? Date.parse(iso) : NaN;
+  if (Number.isNaN(ms)) return "";
+  return new Date(ms + 9 * 3600 * 1000).toISOString().slice(0, -5).replace("T", " ");
 }
 
 export default class FmDecisions extends View {
@@ -573,6 +574,7 @@ export default class FmDecisions extends View {
         : this.loading
           ? "Loading…"
           : "Waiting in chat";
+    const updated = koreaDateTime(this.updatedAt);
     const metaRight = this.error
       ? this.pill("decisions-refresh-error", "Update failed", t, {
           color: t.ansi1,
@@ -580,13 +582,13 @@ export default class FmDecisions extends View {
           border: t.ansi1 + "55",
           strong: true,
         })
-      : this.updatedAt
+      : updated
         ? div()
             .id("decisions-updated")
             .font_family(DATA_FONT)
             .text_size(10.5)
             .text_color(t.dim)
-            .child(`Updated ${koreaTime(this.updatedAt)}`)
+            .child(`Updated ${updated}`)
         : null;
 
     return h_flex()

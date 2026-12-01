@@ -95,7 +95,6 @@ test("parseChatAsks preserves exact file order, reads updated_at without aliasin
     JSON.stringify({ schema: "fm-chat-asks.v2", asks: [] }),
     JSON.stringify({ asks: [] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: "nope" }),
-    JSON.stringify({ schema: "fm-chat-asks.v1", updated_at: 123, asks: [] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: [null] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "", question: "Missing id" }] }),
     JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "bad\nid", question: "Control char id" }] }),
@@ -524,11 +523,11 @@ test("FmDecisions shows 'No question is waiting in chat' for missing file or val
 
   const emptyValid = await mountDecisions({ file: makeChatAsksJson([], { updated_at: "2026-12-01T03:00:00Z" }) });
   assert.equal(emptyValid.byId("decisions-error-banner"), undefined);
-  assert.equal(emptyValid.byId("decisions-updated")?.text, "Updated 12:00:00");
+  assert.equal(emptyValid.byId("decisions-updated")?.text, "Updated 2026-12-01 12:00:00");
   assert.match(emptyValid.byId("decisions-empty")?.text ?? "", /No question is waiting in chat/);
 
   const withAsk = await mountDecisions({ file: makeChatAsksJson([makeAsk()], { updated_at: "2026-12-01T04:15:30Z" }) });
-  assert.equal(withAsk.byId("decisions-updated")?.text, "Updated 13:15:30");
+  assert.equal(withAsk.byId("decisions-updated")?.text, "Updated 2026-12-01 13:15:30");
 
   // An existing blank or whitespace-only file is invalid JSON, not an empty list.
   for (const blank of ["", "   \n"]) {
@@ -536,6 +535,48 @@ test("FmDecisions shows 'No question is waiting in chat' for missing file or val
     assert.match(app.byId("decisions-error-banner")?.text ?? "", /Invalid JSON/i);
     assert.ok(app.byId("decisions-load-failed"));
     assert.equal(app.byId("decisions-empty"), undefined);
+  }
+});
+
+test("FmDecisions header shows the file's own KST calendar date and keeps it across refreshes", async () => {
+  for (const [updated_at, shown] of [
+    ["2020-02-28T15:30:00Z", "Updated 2020-02-29 00:30:00"],
+    ["2025-12-31T23:59:59.500+09:00", "Updated 2025-12-31 23:59:59"],
+  ]) {
+    const app = await mountDecisions({ file: makeChatAsksJson([makeAsk()], { updated_at }) });
+    assert.equal(app.byId("decisions-updated")?.text, shown);
+    app.byId("decisions-refresh").click({}, app.cx);
+    await app.flush();
+    assert.equal(app.byId("decisions-updated")?.text, shown);
+  }
+});
+
+test("FmDecisions omits an absent or unusable updated_at without blocking questions, the empty state, or drafts", async () => {
+  const unusable = [
+    null, 1796095826, true, {}, [], ["2026-12-01T03:00:00Z"], "", "  ", "5", "yesterday", "12:00:00",
+    "2026-12-01", "2026-12-01T03:00:00", "2026-13-01T03:00:00Z",
+  ];
+  for (const updated_at of unusable) {
+    const label = JSON.stringify(updated_at);
+    const empty = await mountDecisions({ file: makeChatAsksJson([], { updated_at }) });
+    assert.equal(empty.byId("decisions-updated"), undefined, label);
+    assert.equal(empty.byId("decisions-error-banner"), undefined, label);
+    assert.ok(empty.byId("decisions-empty"), label);
+  }
+
+  for (const file of [
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [makeAsk()] }),
+    ...unusable.map((updated_at) => makeChatAsksJson([makeAsk()], { updated_at })),
+  ]) {
+    const app = await mountDecisions({ file });
+    assert.equal(app.byId("decisions-updated"), undefined, file);
+    assert.equal(app.byId("decisions-error-banner"), undefined, file);
+    assert.ok(app.byId("decision-row-ask-cost-edit"), file);
+    app.press("1");
+    app.byId("decision-opt-B").click({}, app.cx);
+    app.byId("decision-draft-submit").click({}, app.cx);
+    await app.flush();
+    assert.deepEqual(app.pastedLines, ["[Chat answer] ask-cost-edit: B Side-panel form "], file);
   }
 });
 

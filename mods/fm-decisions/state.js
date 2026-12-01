@@ -68,9 +68,6 @@ export function parseChatAsks(raw) {
   if (!Array.isArray(data.asks)) {
     return { ok: false, error: "Expected an asks array in state/chat-asks.json" };
   }
-  if (data.updated_at !== undefined && data.updated_at !== null && typeof data.updated_at !== "string") {
-    return { ok: false, error: "Expected updated_at to be a string in state/chat-asks.json" };
-  }
   const updatedAt = typeof data.updated_at === "string" ? data.updated_at.trim() : "";
 
   const asks = [];

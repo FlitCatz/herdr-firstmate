@@ -36,6 +36,9 @@ const MIN_GAP_MS = 1000;
 const REFRESH_FALLBACK_MS = 30000;
 const REFRESH_TIMEOUT_MS = 15000;
 const ENTER_RELEASE_TIMEOUT_MS = 2000;
+const SUBMIT_NEWLINE_MAX_GAP_MS = 100;
+const ENTER_NOT_RELEASED =
+  "Enter was not seen released, so nothing was drafted. Your reply is unchanged; click Draft reply to draft it.";
 const DETAIL_FIRST_CHOICE_INDEX = 2;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
 const IMAGE_OR_FILE_CLIPBOARD_TYPE = /picture|PNG|TIFF|JPEG|GIF|PDF|BMP|jp2|heic|8BPS|icns|RTFD|furl|file|alias|«class fss »/i;
@@ -67,6 +70,8 @@ export default class FmDecisions extends View {
     this.enterDown = false;
     /** @type {(() => void) | null} */
     this.enterReleased = null;
+    /** @type {(() => void) | null} */
+    this.enterRepeated = null;
     /** @type {{ timer: any } | null} */
     this.activeRefresh = null;
     /** @type {any} */
@@ -86,6 +91,7 @@ export default class FmDecisions extends View {
     this.syncingInput = false;
     /** @type {string | null} */
     this.replyBeforeChange = null;
+    this.replyChangedAt = 0;
     this.replyInput = TextareaState.new({
       placeholder: "Write your reply… (multiple lines supported)",
       rows: 3,
@@ -104,6 +110,7 @@ export default class FmDecisions extends View {
       if (this.syncingInput || !this.selectedKey) return;
       const draft = this.draftInputs.get(this.selectedKey);
       this.replyBeforeChange = draft.freeText;
+      this.replyChangedAt = Date.now();
       draft.freeText = this.replyInput.value();
       this.scrollToChoice(this.selectedKey);
       cx.notify();
@@ -163,11 +170,16 @@ export default class FmDecisions extends View {
   }
 
   undoSubmitNewline() {
+    const before = this.replyBeforeChange;
+    if (before === null || Date.now() - this.replyChangedAt > SUBMIT_NEWLINE_MAX_GAP_MS) return;
     const draft = this.draftInputs.get(this.selectedKey);
     const cursor = this.replyInput.selected_range().start;
-    const withoutNewline = draft.freeText.slice(0, cursor).replace(/\n[ \t]*$/, "") + draft.freeText.slice(cursor);
-    if (withoutNewline !== this.replyBeforeChange) return;
-    draft.freeText = withoutNewline;
+    const newline = draft.freeText.slice(0, cursor).match(/\n[ \t]*$/);
+    if (!newline) return;
+    const prefix = draft.freeText.slice(0, newline.index);
+    const suffix = draft.freeText.slice(cursor);
+    if (before.length < prefix.length + suffix.length || !before.startsWith(prefix) || !before.endsWith(suffix)) return;
+    draft.freeText = before;
     this.syncReplyInput(this.selectedKey);
   }
 
@@ -511,12 +523,18 @@ export default class FmDecisions extends View {
   async waitForEnterRelease(cx) {
     if (!this.enterDown) return;
     await new Promise((resolve) => {
-      const timer = cx.timer.after(ENTER_RELEASE_TIMEOUT_MS, () => this.enterReleased?.());
+      let timer;
       this.enterReleased = () => {
         timer?.cancel?.();
         this.enterReleased = null;
+        this.enterRepeated = null;
         resolve(null);
       };
+      this.enterRepeated = () => {
+        timer?.cancel?.();
+        timer = cx.timer.after(ENTER_RELEASE_TIMEOUT_MS, () => this.enterReleased?.());
+      };
+      this.enterRepeated();
     });
   }
 
@@ -538,13 +556,14 @@ export default class FmDecisions extends View {
     }
 
     const enteredReplies = this.enteredReplies();
+    const fromEditor = this.editorFocused;
     this.drafting = true;
     this.enterDown = viaEnter;
     this.draftError = "";
     this.releaseEditor();
     cx.notify();
 
-    const assertSafe = ({ requirePopupFocus = false } = {}) => {
+    const assertContext = ({ requirePopupFocus }) => {
       if (this.closed) throw new Error("The popup closed, so nothing was drafted.");
       if (this.error) throw new Error(`Could not load chat questions, so nothing was drafted: ${this.error}`);
       if (!this.items.some((x) => x.askKey === askKey)) {
@@ -557,12 +576,13 @@ export default class FmDecisions extends View {
       if (viaEnter && (this.view !== "detail" || this.selectedKey !== askKey)) {
         throw new Error("Another page was opened while drafting, so nothing was drafted.");
       }
-      if (this.enterDown) {
-        throw new Error("Enter was not seen released, so nothing was drafted. Press Enter again without Cmd, or click Draft reply.");
-      }
       if (requirePopupFocus && !this.handle.is_focused()) {
         throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
       }
+    };
+    const assertSafe = (checks) => {
+      assertContext(checks);
+      if (this.enterDown) throw new Error(ENTER_NOT_RELEASED);
     };
 
     cx.spawn(async (cx) => {
@@ -570,7 +590,11 @@ export default class FmDecisions extends View {
         if (viaEnter) {
           await this.waitForEnterRelease(cx);
           if (this.closed) return;
-          assertSafe({ requirePopupFocus: true });
+          assertContext({ requirePopupFocus: true });
+          if (this.enterDown) {
+            if (fromEditor) this.replyInput.focus();
+            throw new Error(ENTER_NOT_RELEASED);
+          }
         }
         const terminal = await this.firstmateTerminal();
         if (this.closed) return;
@@ -611,7 +635,10 @@ export default class FmDecisions extends View {
   }
 
   onKeyDown(e, cx) {
-    if (e.key === "enter" && this.drafting) this.enterDown = true;
+    if (e.key === "enter" && this.drafting) {
+      this.enterDown = true;
+      this.enterRepeated?.();
+    }
     const res = handlePopupKey(
       { view: this.view, cursorKey: this.cursorKey, selectedKey: this.selectedKey },
       e,

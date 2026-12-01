@@ -285,9 +285,10 @@ async function mountDecisions({
   };
   let textareaReleased = false;
   let textareaVal = "";
-  let textareaCursor = 0;
+  let textareaRange = { start: 0, end: 0 };
   const textareaListeners = {};
   const longTimers = [];
+  let clock = 0;
 
   const cx = {
     notify() {},
@@ -303,7 +304,7 @@ async function mountDecisions({
           setImmediate(() => fn(cx));
           return { cancel() {} };
         }
-        const timer = { ms: _ms, fn, cancelled: false, cancel() { this.cancelled = true; } };
+        const timer = { ms: _ms, dueAt: clock + _ms, fn, cancelled: false, cancel() { this.cancelled = true; } };
         longTimers.push(timer);
         return timer;
       },
@@ -321,9 +322,9 @@ async function mountDecisions({
     on(ev, fn) { (textareaListeners[ev] ??= []).push(fn); },
     emit(ev, payload = {}) { for (const fn of textareaListeners[ev] ?? []) fn(payload, cx); },
     value: () => textareaVal,
-    set_value(v) { textareaVal = String(v ?? ""); textareaCursor = textareaVal.length; },
-    selected_range: () => ({ start: textareaCursor, end: textareaCursor }),
-    set_cursor(at) { textareaCursor = at; },
+    set_value(v) { textareaVal = String(v ?? ""); textareaRange = { start: textareaVal.length, end: textareaVal.length }; },
+    selected_range: () => ({ ...textareaRange }),
+    set_selected_range(range) { textareaRange = { ...range }; },
     set_auto_grow() {},
     set_soft_wrap() {},
     focus() { setKeyboard("editor"); },
@@ -482,8 +483,9 @@ async function mountDecisions({
       if (keyboard === "editor" && key === "enter") {
         const secondary = Boolean(modifiers.platform);
         if (!secondary || submitAddsNewline) {
-          textareaVal = `${textareaVal.slice(0, textareaCursor)}\n${textareaVal.slice(textareaCursor)}`;
-          textareaCursor += 1;
+          const { start, end } = textareaRange;
+          textareaVal = `${textareaVal.slice(0, start)}\n${textareaVal.slice(end)}`;
+          textareaRange = { start: start + 1, end: start + 1 };
           textareaState.emit("change");
         }
         textareaState.emit("submit", { secondary, shift: false });
@@ -501,6 +503,10 @@ async function mountDecisions({
     press(key, modifiers = {}) { this.keyDown(key, modifiers); this.keyUp(key, modifiers); },
     expireTimers: (ms) => {
       for (const t of longTimers) if (t.ms === ms && !t.cancelled) { t.cancelled = true; t.fn(cx); }
+    },
+    advanceTimers: (ms) => {
+      clock += ms;
+      for (const t of longTimers) if (t.dueAt <= clock && !t.cancelled) { t.cancelled = true; t.fn(cx); }
     },
     focusedWhileEnterDown: () => focusedWhileEnterDown,
     pastedWhileEnterDown: () => pastedWhileEnterDown,
@@ -1654,7 +1660,8 @@ const enterPaths = {
 };
 
 test("a draft started with Enter or editor Cmd+Enter moves no focus and pastes nothing until Enter is released", async () => {
-  for (const [name, { draft, prepare, modifiers }] of Object.entries(enterPaths)) {
+  for (const [path, { draft, prepare, modifiers }] of Object.entries(enterPaths)) for (const cmdAtRelease of [true, false]) {
+    const name = `${path}, Cmd ${cmdAtRelease ? "still down" : "already up"} at release`;
     const app = await mountDecisions({ file: twoAsks() });
     prepare(app);
     app.keyDown("enter", modifiers);
@@ -1666,8 +1673,7 @@ test("a draft started with Enter or editor Cmd+Enter moves no focus and pastes n
     assert.deepEqual(app.terminalKeys, [], name);
     assert.notEqual(app.keyboard(), "t-firstmate", name);
 
-    // Cmd may be let go before Enter.
-    app.keyUp("enter", {});
+    app.keyUp("enter", cmdAtRelease ? modifiers : {});
     await app.flush();
     assert.deepEqual(app.pastedLines, [draft], name);
     assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"], name);
@@ -1677,29 +1683,56 @@ test("a draft started with Enter or editor Cmd+Enter moves no focus and pastes n
   }
 });
 
-test("a draft whose Enter release is never seen is cancelled without focusing Firstmate, and can be retried", async () => {
+test("a draft whose Enter release is never seen is cancelled without focusing Firstmate, keeps the reply, and can be retried", async () => {
   for (const [name, { draft, prepare, modifiers }] of Object.entries(enterPaths)) {
     for (const retry of ["enter", "button"]) {
       const app = await mountDecisions({ file: twoAsks() });
       prepare(app);
+      if (name === "editor") app.textareaState.set_selected_range({ start: 0, end: 8 });
       app.keyDown("enter", modifiers);
       app.keyUp("enter", modifiers, { delivered: false });
+      app.keyUp("cmd", {});
       await app.flush();
       assert.deepEqual(app.commands, [], name);
       app.expireTimers(2000);
       await app.flush();
       assert.deepEqual(app.commands, [], name);
       assert.equal(app.execCalls.some((c) => c.args.join(" ").includes("clipboard")), false, name);
-      assert.match(app.byId("decision-action-error")?.text ?? "", /Enter was not seen released, so nothing was drafted/, name);
-      assert.equal(app.keyboard(), "popup", name);
+      assert.match(app.byId("decision-action-error")?.text ?? "", /Enter was not seen released, so nothing was drafted.*click Draft reply/, name);
+      assert.equal(app.keyboard(), name === "editor" ? "editor" : "popup", name);
+      if (name === "editor") {
+        assert.equal(app.textareaState.value(), "my words");
+        assert.equal(app.view.draftInputs.get(app.view.selectedKey).freeText, "my words");
+      }
 
-      if (retry === "enter") app.press("enter");
+      if (retry === "enter") app.press("enter", modifiers);
       else app.byId("decision-draft-submit").click({}, app.cx);
       await app.flush();
       assert.deepEqual(app.pastedLines, [draft], `${name} ${retry}`);
       assert.deepEqual(app.terminalKeys, [], name);
     }
   }
+});
+
+test("an Enter held past the release timeout never returns the keyboard to the editor while it repeats", async () => {
+  const app = await mountDecisions({ file: twoAsks() });
+  enterPaths.editor.prepare(app);
+  app.keyDown("enter", { platform: true });
+  for (let elapsed = 0; elapsed < 5000; elapsed += 500) {
+    app.advanceTimers(500);
+    await app.flush();
+    app.keyDown("enter", {}, { is_held: true });
+    assert.equal(app.keyboard(), "popup");
+  }
+  assert.equal(app.textareaState.value(), "my words");
+  assert.deepEqual(app.commands, []);
+
+  app.keyUp("enter", {}, { delivered: false });
+  app.advanceTimers(2000);
+  await app.flush();
+  assert.equal(app.keyboard(), "editor");
+  assert.equal(app.textareaState.value(), "my words");
+  assert.deepEqual(app.commands, []);
 });
 
 test("a draft waiting for Enter's release is cancelled when its context changes", async () => {
@@ -1759,17 +1792,21 @@ test("Enter pressed again while a draft is prepared starts no second draft and c
 
 test("editor Enter writes a newline, and Cmd+Enter drafts the reply exactly as written before the chord", async () => {
   for (const submitAddsNewline of [true, false]) {
-    for (const [text, cursor, drafted] of [
-      ["my words", 2, "my words"],
-      ["my words", 8, "my words"],
-      ["first\nsecond", 6, "first second"],
-      ["", 0, null],
+    for (const [text, start, end, drafted] of [
+      ["my words", 2, 2, "my words"],
+      ["my words", 8, 8, "my words"],
+      ["first\nsecond", 6, 6, "first second"],
+      ["", 0, 0, null],
+      ["Do not merge", 3, 6, "Do not merge"],
+      ["Do not merge", 0, 12, "Do not merge"],
+      ["first\nsecond", 5, 12, "first second"],
+      ["aaaa", 1, 3, "aaaa"],
     ]) {
       const app = await mountDecisions({ file: makeChatAsksJson([makeAsk({ id: "ask-free", options: [] })]), submitAddsNewline });
       app.press("1");
       app.press("enter");
       app.typeFreeText(text);
-      app.textareaState.set_cursor(cursor);
+      app.textareaState.set_selected_range({ start, end });
       app.press("enter", { platform: true });
       await app.flush();
       assert.deepEqual(app.pastedLines, drafted === null ? [] : [`[Chat answer] ask-free: ${drafted} `]);
@@ -1779,7 +1816,7 @@ test("editor Enter writes a newline, and Cmd+Enter drafts the reply exactly as w
     typed.press("1");
     typed.press("enter");
     typed.typeFreeText("onetwo");
-    typed.textareaState.set_cursor(3);
+    typed.textareaState.set_selected_range({ start: 3, end: 3 });
     typed.press("enter");
     await typed.flush();
     assert.equal(typed.textareaState.value(), "one\ntwo");
@@ -1787,6 +1824,16 @@ test("editor Enter writes a newline, and Cmd+Enter drafts the reply exactly as w
     typed.press("enter", { platform: true });
     await typed.flush();
     assert.deepEqual(typed.pastedLines, ["[Chat answer] ask-free: one two "]);
+
+    const deleted = await mountDecisions({ file: makeChatAsksJson([makeAsk({ id: "ask-free", options: [] })]), submitAddsNewline });
+    deleted.press("1");
+    deleted.press("enter");
+    deleted.typeFreeText("keep\nX");
+    deleted.typeFreeText("keep\n");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    deleted.press("enter", { platform: true });
+    await deleted.flush();
+    assert.deepEqual(deleted.pastedLines, ["[Chat answer] ask-free: keep "], "text deleted before the chord stays deleted");
   }
 });
 

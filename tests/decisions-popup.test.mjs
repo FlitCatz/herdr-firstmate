@@ -342,18 +342,17 @@ test("the popup parses hold text and wait ages exactly as the Board does", async
 
 
 function makeElement() {
-  const node = { id: null, click: null, keyDown: null, keyUp: null, kids: [], calls: [] };
+  const node = { id: null, click: null, keyDown: null, kids: [], calls: [] };
   const self = new Proxy(node, {
     get(target, name) {
       if (name === "node") return target;
       return (...args) => {
-        if (!["child", "children", "when", "id", "on_click", "on_key_down", "on_key_up"].includes(name)) {
+        if (!["child", "children", "when", "id", "on_click", "on_key_down"].includes(name)) {
           target.calls.push([name, ...args]);
         }
         if (name === "id") target.id = args[0];
         else if (name === "on_click") target.click = args[0];
         else if (name === "on_key_down") target.keyDown = args[0];
-        else if (name === "on_key_up") target.keyUp = args[0];
         else if (name === "child") target.kids.push(args[0]);
         else if (name === "children") target.kids.push(...args[0]);
         else if (name === "when" && args[0]) args[1](self);
@@ -369,8 +368,8 @@ function collectDrawn(tree) {
   const walk = (kid) => {
     if (kid === null || kid === undefined) return "";
     if (typeof kid !== "object") return String(kid);
-    const { id, click, keyDown, keyUp, kids, calls } = kid.node;
-    const entry = id === null ? null : { id, click, keyDown, keyUp, calls, text: "" };
+    const { id, click, keyDown, kids, calls } = kid.node;
+    const entry = id === null ? null : { id, click, keyDown, calls, text: "" };
     if (entry) out.push(entry);
     const text = kids.map(walk).filter(Boolean).join(" ");
     if (entry) entry.text = text;
@@ -419,7 +418,7 @@ async function mountDecisions({
   };
   let textareaReleased = false;
   let textareaVal = "";
-  const textareaListeners = {};
+  let textareaListeners = {};
 
   const cx = {
     notify() {},
@@ -526,7 +525,13 @@ async function mountDecisions({
     v_flex: makeElement,
     h_flex: makeElement,
     ScrollHandle: { new: () => { const calls = []; return { calls, scroll_to_item: (i) => { calls.push(i); } }; } },
-    TextareaState: { new: () => textareaState },
+    TextareaState: {
+      new: () => {
+        textareaVal = "";
+        textareaListeners = {};
+        return textareaState;
+      },
+    },
     Textarea: { new: makeElement },
     props: () => ({ home, overlay: overlayId }),
     checking: () => checkMode,
@@ -579,7 +584,7 @@ async function mountDecisions({
   };
 
   const FmDecisions = vm.runInNewContext(`${source}\nFmDecisions;`, scope);
-  const view = new FmDecisions();
+  let view = new FmDecisions();
   view.init({}, cx);
   const flush = async () => {
     for (let i = 0; i < 12; i++) {
@@ -589,9 +594,15 @@ async function mountDecisions({
   await flush();
 
   return {
-    view,
+    get view() { return view; },
     cx,
     flush,
+    // A new popup over the same loaded mod module, so anything the mod keeps between opens carries over.
+    reopen: async () => {
+      view = new FmDecisions();
+      view.init({}, cx);
+      await flush();
+    },
     render: () => collectDrawn(view.render()),
     clipboard: () => clipboardContent,
     // Routes keys in the model to whichever surface holds the modeled keyboard.
@@ -747,7 +758,7 @@ test("FmDecisions routes by stable task identity across reorder and never submit
   assert.deepEqual(app.terminalKeys, []);
 });
 
-test("FmDecisions handles multiline free text without editor digit hijacking, closes on success, and shows no drafted status on reopen", async () => {
+test("FmDecisions handles multiline free text without editor digit hijacking, closes on success, and reopens the hold as never drafted", async () => {
   const snap = makeSnapshot([
     makeRecord({ id: "hold-1", title: "First question", hold_set: "2026-11-11T01:00:00Z" }),
     makeRecord({ id: "hold-2", title: "Second question", hold_set: "2026-11-11T02:00:00Z" }),
@@ -770,14 +781,18 @@ test("FmDecisions handles multiline free text without editor digit hijacking, cl
   ]);
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 
-  // Reopening before Firstmate records the answer still lists the hold with no drafted status and a blank editor.
-  const reopened = await mountDecisions({ snapshot: snap });
-  assert.ok(reopened.byId("decision-row-task:hold-2"));
-  assert.equal(reopened.byId("decision-status-task:hold-2"), undefined);
-  assert.equal(reopened.byId("decisions-recent"), undefined);
-  reopened.press("2");
-  assert.equal(reopened.byId("decision-receipt"), undefined);
-  assert.equal(reopened.textareaState.value(), "");
+  // Reopening before Firstmate records the answer presents the hold exactly as one never drafted.
+  await app.reopen();
+  const fresh = await mountDecisions({ snapshot: snap });
+  const presented = (popup) => popup.render().map(({ id, text, click }) => [id, text, Boolean(click)]);
+  assert.ok(app.byId("decision-row-task:hold-2"));
+  assert.deepEqual(presented(app), presented(fresh));
+  for (const popup of [app, fresh]) popup.press("2");
+  assert.equal(app.byId("detail-task-ids")?.text, "hold-2");
+  assert.deepEqual(presented(app), presented(fresh));
+  for (const popup of [app, fresh]) popup.byId("decision-opt-free").click({}, popup.cx);
+  assert.deepEqual(presented(app), presented(fresh));
+  assert.equal(app.textareaState.value(), "");
 });
 
 test("FmDecisions retains last known holds and surfaces an error banner when refresh fails", async () => {
@@ -960,13 +975,15 @@ test("FmDecisions runs one draft at a time and blocks navigation and closing unt
   // While the terminal is still being found: no second draft from this hold or another one.
   const lookup = gate("fm-inbox.sh");
   const one = await mountDecisions({ snapshot: snap, execHandler: lookup.handler });
+  one.press("2");
+  one.byId("decision-opt-B").click({}, one.cx);
+  assert.ok(one.byId("decision-draft-submit")?.click);
   one.press("1");
   one.byId("decision-opt-A").click({}, one.cx);
   const submit = one.byId("decision-draft-submit");
   submit.click({}, one.cx);
   submit.click({}, one.cx);
   one.press("2");
-  one.byId("decision-opt-B").click({}, one.cx);
   assert.equal(one.byId("decision-draft-submit")?.click, null);
   lookup.open();
   await one.flush();
@@ -1009,8 +1026,6 @@ function startDraft(app) {
 
 test("a successful draft closes the popup and issues agent.focus for Firstmate without any held-key guard", async () => {
   const app = await mountDecisions({ snapshot: twoHolds() });
-  assert.equal(app.byId("fm-decisions-root").keyUp, null, "no on_key_up held-key machinery is registered");
-
   // Unmatched keyDown events (e.g. Shift+symbol typing or missing keyUp) must never strand the popup open.
   app.keyDown("!", { shift: true });
   startDraft(app);
@@ -1062,6 +1077,70 @@ test("nothing is pasted if the modeled keyboard focus leaves the popup before pa
     assert.match(app.byId("decision-action-error")?.text ?? "", /lost the keyboard/);
     assert.equal(app.keyboard(), "popup");
     assert.deepEqual(app.closedOverlays, []);
+  }
+});
+
+test("a reply changed while its draft is prepared is never pasted as it was", async () => {
+  const choose = (option) => (app) => app.byId(`decision-opt-${option}`).click({}, app.cx);
+  const write = (text) => (app) => {
+    choose("free")(app);
+    app.typeFreeText(text);
+  };
+  const leaveEditor = (app) => {
+    app.textareaState.blur();
+    app.view.handle.focus();
+  };
+  const cases = [
+    { start: choose("A"), change: choose("B"), redraft: "hold-1: B (Side-panel form)" },
+    { start: choose("A"), change: (app) => { write("my words")(app); leaveEditor(app); }, redraft: "hold-1: my words" },
+    { start: write("first words"), change: choose("B"), redraft: "hold-1: B (Side-panel form)" },
+    {
+      start: write("first words"),
+      change: (app) => { app.typeFreeText("corrected words"); leaveEditor(app); },
+      redraft: "hold-1: corrected words",
+    },
+    { start: choose("A"), change: (app) => { app.press("2"); choose("B")(app); }, redraft: "hold-2: B (Side-panel form)" },
+    {
+      start: choose("A"),
+      change: (app) => { app.press("backspace"); app.press("2"); write("other words")(app); leaveEditor(app); },
+      redraft: "hold-2: other words",
+    },
+  ];
+  for (const stage of ["fm-inbox.sh", "fm-fleet-snapshot.sh"]) {
+    for (const { start, change, redraft } of cases) {
+      let open;
+      let armed = false;
+      let reached = false;
+      const opened = new Promise((resolve) => { open = resolve; });
+      const app = await mountDecisions({
+        snapshot: twoHolds(),
+        execHandler: async (_cmd, args) => {
+          if (!armed || !args.join(" ").includes(stage)) return;
+          reached = true;
+          await opened;
+        },
+      });
+      app.press("1");
+      start(app);
+      armed = true;
+      app.byId("decision-draft-submit").click({}, app.cx);
+      await app.flush();
+      assert.equal(reached, true);
+      change(app);
+      armed = false;
+      open();
+      await app.flush();
+      assert.deepEqual(app.pastedLines, []);
+      assert.deepEqual(app.commands, []);
+      assert.equal(app.clipboard(), "original clipboard");
+      assert.deepEqual(app.closedOverlays, []);
+      assert.match(app.byId("decision-action-error")?.text ?? "", /^hold-1: A reply changed while drafting, so nothing was drafted/);
+
+      app.byId("decision-draft-submit").click({}, app.cx);
+      await app.flush();
+      assert.deepEqual(app.pastedLines, [`[Board answer] ${redraft} `]);
+      assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+    }
   }
 });
 

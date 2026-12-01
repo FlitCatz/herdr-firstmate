@@ -135,6 +135,14 @@ export default class FmDecisions extends View {
     return draft;
   }
 
+  enteredReplies() {
+    return JSON.stringify(
+      [...this.draftInputs]
+        .map(([holdKey, { choice, freeText }]) => [holdKey, choice, choice === "free" ? freeText : ""])
+        .filter(([, choice, text]) => choice !== "" && (choice !== "free" || text !== "")),
+    );
+  }
+
   syncReplyInput(holdKey) {
     const draft = this.draftInputs.get(holdKey);
     this.syncingInput = true;
@@ -418,6 +426,7 @@ export default class FmDecisions extends View {
       return;
     }
 
+    const enteredReplies = this.enteredReplies();
     this.drafting = true;
     this.draftError = "";
     this.releaseEditor();
@@ -429,6 +438,9 @@ export default class FmDecisions extends View {
         throw new Error("The hold changed or is no longer pending, so nothing was drafted.");
       }
       if (this.editorFocused) throw new Error("A reply is being edited, so nothing was drafted. Finish it, then try again.");
+      if (this.enteredReplies() !== enteredReplies) {
+        throw new Error("A reply changed while drafting, so nothing was drafted. Check it, then try again.");
+      }
       if (!this.handle.is_focused()) throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
     };
 

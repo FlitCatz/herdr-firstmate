@@ -3,8 +3,7 @@
   "title": "Chat Questions",
   "overlay": {
     "kind": "dialog",
-    "width": 720,
-    "height": 0.86
+    "width": 720
   },
   "palette": [
     {

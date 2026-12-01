@@ -491,11 +491,12 @@ async function mountDecisions({
   };
 }
 
-test("fm-decisions mod.json declares native overlay dialog and command palette entry", async () => {
+test("fm-decisions mod.json declares content-fit native overlay dialog and command palette entry", async () => {
   const manifest = JSON.parse(await readFile(new URL("mods/fm-decisions/mod.json", repoRoot), "utf8"));
   assert.equal(manifest.place, "none");
   assert.equal(manifest.overlay?.kind, "dialog");
   assert.equal(manifest.overlay?.width, 720);
+  assert.equal(Object.hasOwn(manifest.overlay ?? {}, "height"), false, "omitting height enables Herdr dialog fit-content up to its 0.85 window-height cap");
   const entry = manifest.palette?.find((p) => p.command === "mod.open" && p.args?.name === "fm-decisions");
   assert.ok(entry, "palette entry for mod.open fm-decisions must exist");
 });
@@ -1616,4 +1617,77 @@ test("FmDecisions detail 1-9, Backspace, and Esc shortcuts remain intact outside
   assert.ok(app.byId("decisions-list-view"));
   app.press("escape");
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+});
+
+test("FmDecisions sizes List-first and detail containers to content height while preserving vertical scrolling for long fixtures", async () => {
+  const hasCall = (node, name, ...args) =>
+    node?.calls?.some((c) => c[0] === name && args.every((a, i) => c[i + 1] === a)) ?? false;
+  const assertFitChain = (app, viewId, scrollId, pinnedIds) => {
+    const root = app.byId("fm-decisions-root");
+    const view = app.byId(viewId);
+    const scroll = app.byId(scrollId);
+    assert.ok(root && view && scroll, `expected ${viewId} and ${scrollId}`);
+    assert.equal(hasCall(root, "w_full"), true);
+    assert.equal(hasCall(root, "min_h", 0), true);
+    assert.equal(hasCall(root, "size_full"), false);
+    assert.equal(hasCall(root, "h_full"), false);
+
+    assert.equal(hasCall(view, "w_full"), true);
+    assert.equal(hasCall(view, "flex_initial"), true);
+    assert.equal(hasCall(view, "min_h", 0), true);
+    assert.equal(hasCall(view, "flex_1"), false);
+    assert.equal(hasCall(view, "size_full"), false);
+
+    assert.equal(hasCall(scroll, "w_full"), true);
+    assert.equal(hasCall(scroll, "h_auto"), true);
+    assert.equal(hasCall(scroll, "flex_initial"), true);
+    assert.equal(hasCall(scroll, "min_h", 0), true);
+    assert.equal(hasCall(scroll, "overflow_y_scrollbar"), true);
+    assert.equal(hasCall(scroll, "flex_1"), false);
+    assert.equal(hasCall(scroll, "size_full"), false);
+
+    for (const id of pinnedIds) {
+      assert.equal(hasCall(app.byId(id), "flex_none"), true, `${id} should stay pinned`);
+    }
+  };
+
+  // Short list (1 waiting question) + short detail.
+  const shortApp = await mountDecisions({ file: makeChatAsksJson([makeAsk({ id: "ask-short" })]) });
+  assertFitChain(shortApp, "decisions-list-view", "decisions-list-scroll", ["decisions-header", "decisions-list-footer"]);
+  shortApp.press("1");
+  assertFitChain(shortApp, "decisions-detail-view", "decision-detail-scroll", [
+    "decisions-header",
+    "decision-back-bar",
+    "decision-detail-footer",
+  ]);
+
+  // Long list (16 waiting questions) + long detail (10 options + lengthy detail text) + gone-item detail.
+  const longOptions = Array.from({ length: 10 }, (_, i) => ({
+    key: String.fromCharCode(65 + i),
+    label: `Option ${String.fromCharCode(65 + i)} with detailed description for wrapping`,
+  }));
+  const longAsks = Array.from({ length: 16 }, (_, i) =>
+    makeAsk({
+      id: `ask-long-${String(i + 1).padStart(2, "0")}`,
+      question: `Long waiting question #${i + 1}`,
+      detail: "Extended context ".repeat(18).trim(),
+      options: longOptions,
+      recommended: "A",
+    }),
+  );
+  const longApp = await mountDecisions({ file: makeChatAsksJson(longAsks) });
+  assertFitChain(longApp, "decisions-list-view", "decisions-list-scroll", ["decisions-header", "decisions-list-footer"]);
+  longApp.press("1");
+  assertFitChain(longApp, "decisions-detail-view", "decision-detail-scroll", [
+    "decisions-header",
+    "decision-back-bar",
+    "decision-detail-footer",
+  ]);
+
+  // Gone detail state also uses content-fit scroll layout.
+  longApp.setNextFiles([makeChatAsksJson([])]);
+  longApp.press("r");
+  await longApp.flush();
+  assert.ok(longApp.byId("decision-gone"));
+  assertFitChain(longApp, "decisions-detail-view", "decision-detail-scroll", ["decisions-header", "decision-back-bar"]);
 });

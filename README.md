@@ -31,7 +31,7 @@ The Board is reached through the separate leader-key mod (herdr-leader-keys): `C
 
 ### Chat questions decision popup (`fm-decisions`)
 
-`fm-decisions` is an independent List-first dialog overlay for questions Main Firstmate is currently waiting on in chat, read from `<home>/state/chat-asks.json` (`fm-chat-asks.v1`). It does not show Board captain holds or the broader Waiting on you list. It adds a **Firstmate Chat Questions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`).
+`fm-decisions` is an independent List-first dialog overlay (720px wide, sized to its content in both list and detail views up to Herdr's 0.85 window-height dialog cap with vertical scrolling beyond it) for questions Main Firstmate is currently waiting on in chat, read from `<home>/state/chat-asks.json` (`fm-chat-asks.v1`). It does not show Board captain holds or the broader Waiting on you list. It adds a **Firstmate Chat Questions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`).
 
 Installing the mod binds no key. To open it with `Cmd+K`, first check that your Herdr home's `keys.json` has no `cmd-k` entry in any section (Herdr 0.1.18's macOS defaults have none), then add this one entry to its `global` section yourself, without removing anything:
 

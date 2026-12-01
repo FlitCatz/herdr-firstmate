@@ -905,7 +905,9 @@ export default class FmDecisions extends View {
   renderListView(t) {
     const body = v_flex()
       .id("decisions-list-scroll")
-      .flex_1()
+      .w_full()
+      .h_auto()
+      .flex_initial()
       .min_h(0)
       .overflow_y_scrollbar()
       .track_scroll(this.listScroll)
@@ -990,7 +992,7 @@ export default class FmDecisions extends View {
           .child("Numbers navigate only · routes by ask id"),
       );
 
-    return v_flex().id("decisions-list-view").flex_1().min_h(0).child(body).child(footer);
+    return v_flex().id("decisions-list-view").w_full().flex_initial().min_h(0).child(body).child(footer);
   }
 
   renderDetailView(t) {
@@ -1046,7 +1048,9 @@ export default class FmDecisions extends View {
     if (!item) {
       const missingBody = v_flex()
         .id("decision-detail-scroll")
-        .flex_1()
+        .w_full()
+        .h_auto()
+        .flex_initial()
         .min_h(0)
         .overflow_y_scrollbar()
         .track_scroll(this.detailScroll)
@@ -1073,7 +1077,7 @@ export default class FmDecisions extends View {
                 ),
         );
 
-      return v_flex().id("decisions-detail-view").flex_1().min_h(0).child(backBar).child(missingBody);
+      return v_flex().id("decisions-detail-view").w_full().flex_initial().min_h(0).child(backBar).child(missingBody);
     }
 
     const draft = this.draftInputs.get(item.askKey);
@@ -1091,7 +1095,9 @@ export default class FmDecisions extends View {
 
     const sheet = v_flex()
       .id("decision-detail-scroll")
-      .flex_1()
+      .w_full()
+      .h_auto()
+      .flex_initial()
       .min_h(0)
       .overflow_y_scrollbar()
       .track_scroll(this.detailScroll)
@@ -1351,7 +1357,8 @@ export default class FmDecisions extends View {
 
     return v_flex()
       .id("decisions-detail-view")
-      .flex_1()
+      .w_full()
+      .flex_initial()
       .min_h(0)
       .child(backBar)
       .child(sheet)
@@ -1365,7 +1372,7 @@ export default class FmDecisions extends View {
 
     return v_flex()
       .id("fm-decisions-root")
-      .size_full()
+      .w_full()
       .min_h(0)
       .bg(t.popover)
       .text_size(baseSize)

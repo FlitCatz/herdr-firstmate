@@ -585,7 +585,8 @@ test("FmDecisions treats an unreadable or invalid file as unknown in the detail 
 
     app.press("r");
     await app.flush();
-    assert.ok(app.byId("decisions-load-failed"));
+    assert.match(app.byId("decisions-load-failed")?.text ?? "", /Could not load chat questions/);
+    assert.match(app.byId("decision-position")?.text ?? "", /Could not load/);
     assert.equal(app.byId("decision-gone"), undefined);
     assert.doesNotMatch(app.byId("fm-decisions-root").text, /no longer waiting|First ask/);
     assert.equal(app.byId("decision-draft-submit"), undefined);
@@ -600,6 +601,7 @@ test("FmDecisions treats an unreadable or invalid file as unknown in the detail 
     await app.flush();
     assert.equal(app.byId("decisions-load-failed"), undefined);
     assert.match(app.byId("decision-gone")?.text ?? "", /no longer waiting/);
+    assert.match(app.byId("decision-position")?.text ?? "", /no longer waiting/);
   }
 });
 
@@ -1207,7 +1209,10 @@ test("an ask removed, updated, or invalidated in state/chat-asks.json before pas
   assert.deepEqual(broken.commands, []);
   assert.deepEqual(broken.pastedLines, []);
   assert.ok(broken.byId("decisions-error-banner"));
-  assert.match(broken.byId("decision-action-error")?.text ?? "", /Invalid JSON/);
+  assert.match(
+    broken.byId("decision-action-error")?.text ?? "",
+    /Could not load chat questions, so nothing was drafted: Invalid JSON/,
+  );
   broken.press("backspace");
   assert.equal(broken.byId("decision-row-ask-1"), undefined, "stale rows cleared on pre-paste parse failure");
 

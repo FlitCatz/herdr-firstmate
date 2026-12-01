@@ -94,7 +94,7 @@ export default class FmDecisions extends View {
     });
     this.replyInput.on("change", (_e, cx) => {
       if (this.syncingInput || !this.selectedKey) return;
-      const draft = this.ensureDraftInput(this.selectedKey);
+      const draft = this.draftInputs.get(this.selectedKey);
       draft.freeText = this.replyInput.value();
       cx.notify();
     });
@@ -125,19 +125,6 @@ export default class FmDecisions extends View {
     if (id) closeOverlay(id);
   }
 
-  ensureDraftInput(askKey, item = null) {
-    let draft = this.draftInputs.get(askKey);
-    if (!draft) {
-      // No preselected preset option; when there are no preset options at all, open directly to free text.
-      const hasOptions = (item?.options?.length ?? 0) > 0;
-      draft = { free: !hasOptions, choice: "", freeText: "" };
-      this.draftInputs.set(askKey, draft);
-    } else if (item && !(item.options?.length > 0)) {
-      draft.free = true;
-    }
-    return draft;
-  }
-
   enteredReplies() {
     return JSON.stringify(
       [...this.draftInputs]
@@ -150,7 +137,7 @@ export default class FmDecisions extends View {
     const draft = this.draftInputs.get(askKey);
     this.syncingInput = true;
     try {
-      this.replyInput.set_value(draft?.freeText ?? "");
+      this.replyInput.set_value(draft.freeText);
     } finally {
       this.syncingInput = false;
     }
@@ -161,25 +148,23 @@ export default class FmDecisions extends View {
     cx.timer.every(REFRESH_FALLBACK_MS, (cx) => {
       if (!this.closed) this.refresh(cx);
     });
-    if (typeof watchFolder === "function") {
-      const stateDir = `${this.homePath}/state`;
-      const asksPath = `${stateDir}/chat-asks.json`;
-      cx.spawn(async (cx) => {
-        while (!this.closed) {
-          const watch = watchFolder(stateDir);
-          this.stateWatch = watch;
-          try {
-            const changed = await watch;
-            if (this.closed || !changed?.length) break;
-            if (changed.some((p) => p === stateDir || p === asksPath || String(p).endsWith("/chat-asks.json"))) {
-              this.refresh(cx, { force: true });
-            }
-          } catch {
-            break;
+    const stateDir = `${this.homePath}/state`;
+    const asksPath = `${stateDir}/chat-asks.json`;
+    cx.spawn(async (cx) => {
+      while (!this.closed) {
+        const watch = watchFolder(stateDir);
+        this.stateWatch = watch;
+        try {
+          const changed = await watch;
+          if (this.closed || !changed?.length) break;
+          if (changed.some((p) => p === stateDir || p === asksPath || String(p).endsWith("/chat-asks.json"))) {
+            this.refresh(cx, { force: true });
           }
+        } catch {
+          break;
         }
-      });
-    }
+      }
+    });
   }
 
   fm(script, args, opts) {
@@ -207,9 +192,7 @@ export default class FmDecisions extends View {
     } else if (!this.items.length) {
       this.cursorKey = null;
     }
-    const activeItem = this.items.find((x) => x.askKey === this.selectedKey);
-    if (activeItem) this.ensureDraftInput(this.selectedKey, activeItem);
-    else if (this.editorFocused) this.releaseEditor();
+    if (this.editorFocused && !this.items.some((x) => x.askKey === this.selectedKey)) this.releaseEditor();
   }
 
   // On bad JSON, unknown schema, or read error, clear rows so stale asks are never shown.
@@ -288,7 +271,10 @@ export default class FmDecisions extends View {
     this.cursorKey = askKey;
     this.view = "detail";
     this.detailScroll.scroll_to_item(0);
-    this.ensureDraftInput(askKey, item);
+    // No preselected preset option; when there are no preset options at all, open directly to free text.
+    if (!this.draftInputs.has(askKey)) {
+      this.draftInputs.set(askKey, { free: item.options.length === 0, choice: "", freeText: "" });
+    }
     this.syncReplyInput(askKey);
     this.handle.focus();
     cx.notify();
@@ -304,7 +290,7 @@ export default class FmDecisions extends View {
 
   selectOption(askKey, choice, cx) {
     if (this.pasting) return;
-    const draft = this.ensureDraftInput(askKey);
+    const draft = this.draftInputs.get(askKey);
     draft.free = false;
     draft.choice = choice;
     this.releaseEditor();
@@ -313,7 +299,7 @@ export default class FmDecisions extends View {
 
   selectFreeText(askKey, cx) {
     if (this.pasting) return;
-    const draft = this.ensureDraftInput(askKey);
+    const draft = this.draftInputs.get(askKey);
     draft.free = true;
     draft.choice = "";
     this.replyInput.focus();
@@ -444,7 +430,7 @@ export default class FmDecisions extends View {
     if (this.drafting) return;
     // Captured before async lookup/paste so a file reorder or navigation during it cannot misroute.
     const { askKey, id } = item;
-    const draft = this.ensureDraftInput(askKey, item);
+    const draft = this.draftInputs.get(askKey);
     const formatted = formatChatAnswerDraft(id, {
       free: draft.free,
       choice: draft.choice,
@@ -1037,7 +1023,7 @@ export default class FmDecisions extends View {
       return v_flex().id("decisions-detail-view").flex_1().min_h(0).child(backBar).child(missingBody);
     }
 
-    const draft = this.ensureDraftInput(item.askKey, item);
+    const draft = this.draftInputs.get(item.askKey);
     const options = item.options ?? [];
     const canDraft = !this.drafting && formatChatAnswerDraft(item.id, {
       free: draft.free,

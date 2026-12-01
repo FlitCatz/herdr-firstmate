@@ -191,17 +191,15 @@ async function loadBoard(scope = {}) {
 }
 
 function makeElement() {
-  const node = { id: null, click: null, keyDown: null, kids: [], calls: [] };
+  const node = { id: null, click: null, keyDown: null, keyUp: null, kids: [] };
   const self = new Proxy(node, {
     get(target, name) {
       if (name === "node") return target;
       return (...args) => {
-        if (!["child", "children", "when", "id", "on_click", "on_key_down"].includes(name)) {
-          target.calls.push([name, ...args]);
-        }
         if (name === "id") target.id = args[0];
         else if (name === "on_click") target.click = args[0];
         else if (name === "on_key_down") target.keyDown = args[0];
+        else if (name === "on_key_up") target.keyUp = args[0];
         else if (name === "child") target.kids.push(args[0]);
         else if (name === "children") target.kids.push(...args[0]);
         else if (name === "when" && args[0]) args[1](self);
@@ -217,8 +215,9 @@ function collectDrawn(tree) {
   const walk = (kid) => {
     if (kid === null || kid === undefined) return "";
     if (typeof kid !== "object") return String(kid);
-    const { id, click, keyDown, kids, calls } = kid.node;
-    const entry = id === null ? null : { id, click, keyDown, calls, text: "" };
+    const { id, click, keyDown, keyUp, kids } = kid.node;
+    const childIds = kids.map((child) => child?.node?.id ?? null);
+    const entry = id === null ? null : { id, click, keyDown, keyUp, childIds, text: "" };
     if (entry) out.push(entry);
     const text = kids.map(walk).filter(Boolean).join(" ");
     if (entry) entry.text = text;
@@ -251,6 +250,8 @@ async function mountDecisions({
   readHandler = null,
   // Models whether agent.focus moves keyboard focus onto the focused terminal while the dialog is still open.
   agentFocusMovesKeyboard = true,
+  // Whether the modeled textarea adds a newline before it reports Cmd+Enter as a submit.
+  submitAddsNewline = true,
   storage = makeMemoryStorage(),
   sharedState = new Map(),
 } = {}) {
@@ -273,6 +274,9 @@ async function mountDecisions({
   let keyboard = null;
   let paneTerminal = "t-other";
   const terminalKeys = [];
+  let enterHeld = false;
+  let focusedWhileEnterDown = false;
+  let pastedWhileEnterDown = false;
   const setKeyboard = (to) => {
     const left = keyboard;
     keyboard = to;
@@ -281,7 +285,9 @@ async function mountDecisions({
   };
   let textareaReleased = false;
   let textareaVal = "";
+  let textareaCursor = 0;
   const textareaListeners = {};
+  const longTimers = [];
 
   const cx = {
     notify() {},
@@ -295,8 +301,11 @@ async function mountDecisions({
       after(_ms, fn) {
         if (_ms === 100 || _ms === 300) {
           setImmediate(() => fn(cx));
+          return { cancel() {} };
         }
-        return { cancel() {} };
+        const timer = { ms: _ms, fn, cancelled: false, cancel() { this.cancelled = true; } };
+        longTimers.push(timer);
+        return timer;
       },
     },
     focus_handle() {
@@ -310,9 +319,11 @@ async function mountDecisions({
 
   const textareaState = {
     on(ev, fn) { (textareaListeners[ev] ??= []).push(fn); },
-    emit(ev) { for (const fn of textareaListeners[ev] ?? []) fn({}, cx); },
+    emit(ev, payload = {}) { for (const fn of textareaListeners[ev] ?? []) fn(payload, cx); },
     value: () => textareaVal,
-    set_value(v) { textareaVal = String(v ?? ""); },
+    set_value(v) { textareaVal = String(v ?? ""); textareaCursor = textareaVal.length; },
+    selected_range: () => ({ start: textareaCursor, end: textareaCursor }),
+    set_cursor(at) { textareaCursor = at; },
     set_auto_grow() {},
     set_soft_wrap() {},
     focus() { setKeyboard("editor"); },
@@ -403,6 +414,8 @@ async function mountDecisions({
     sessionStorage: storage,
     run: (name, args) => {
       commands.push({ name, args });
+      if (name === "agent.focus") focusedWhileEnterDown ||= enterHeld;
+      if (name === "terminal.paste") pastedWhileEnterDown ||= enterHeld;
       if (name === "agent.focus") {
         setImmediate(() => {
           paneTerminal = args.terminal;
@@ -464,11 +477,35 @@ async function mountDecisions({
     render: () => collectDrawn(view.render()),
     clipboard: () => clipboardContent,
     keyDown: (key, modifiers = {}, extra = {}) => {
+      if (key === "enter") enterHeld = true;
       if (keyboard === "dialog") return;
+      if (keyboard === "editor" && key === "enter") {
+        const secondary = Boolean(modifiers.platform);
+        if (!secondary || submitAddsNewline) {
+          textareaVal = `${textareaVal.slice(0, textareaCursor)}\n${textareaVal.slice(textareaCursor)}`;
+          textareaCursor += 1;
+          textareaState.emit("change");
+        }
+        textareaState.emit("submit", { secondary, shift: false });
+        return;
+      }
       if (!["popup", "editor"].includes(keyboard)) { terminalKeys.push(key); return; }
       collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyDown({ key, modifiers, ...extra }, cx);
     },
-    press(key, modifiers = {}, extra = {}) { this.keyDown(key, modifiers, extra); },
+    // `delivered: false` models a key-up the popup never hears, such as one lost while Cmd is down.
+    keyUp: (key, modifiers = {}, { delivered = true } = {}) => {
+      if (key === "enter") enterHeld = false;
+      if (!delivered || !["popup", "editor"].includes(keyboard)) return;
+      collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyUp({ key, modifiers }, cx);
+    },
+    press(key, modifiers = {}) { this.keyDown(key, modifiers); this.keyUp(key, modifiers); },
+    expireTimers: (ms) => {
+      for (const t of longTimers) if (t.ms === ms && !t.cancelled) { t.cancelled = true; t.fn(cx); }
+    },
+    focusedWhileEnterDown: () => focusedWhileEnterDown,
+    pastedWhileEnterDown: () => pastedWhileEnterDown,
+    detailScrollTarget: () =>
+      collectDrawn(view.render()).find((x) => x.id === "decision-detail-scroll").childIds[view.detailScroll.calls.at(-1)],
     terminalKeys,
     keyboard: () => keyboard,
     setPaneTerminal: (t) => { paneTerminal = t; },
@@ -962,7 +999,7 @@ test("FmDecisions supports free-text-only asks and closes cleanly after drafting
   const app = await mountDecisions({ file });
   app.press("1");
   assert.ok(app.byId("decision-free-editor"));
-  assert.equal(app.byId("decision-options"), undefined);
+  assert.equal(app.render().some((x) => x.id.startsWith("decision-opt-")), false);
   assert.equal(app.byId("decision-draft-submit")?.click, null);
 
   app.typeFreeText("Use 15m TTL\nRoll out to staging first");
@@ -1088,7 +1125,7 @@ test("FmDecisions runs one draft at a time and blocks navigation and closing unt
   assert.deepEqual(two.closedOverlays, ["overlay-decisions-1"]);
 });
 
-test("a successful draft closes the popup and issues agent.focus for Firstmate without any held-key guard", async () => {
+test("a successful draft closes the popup and issues agent.focus for Firstmate without tracking keys other than Enter", async () => {
   const app = await mountDecisions({ file: twoAsks() });
   app.keyDown("!", { shift: true });
   startDraft(app);
@@ -1472,11 +1509,30 @@ test("handlePopupKey handles detail option letters, Shift+R/J/K exceptions, choi
   const noRjkDetail = { view: "detail", cursorKey: "ask-key-2", selectedKey: "ask-key-2" };
   assert.deepEqual(handlePopupKey(noRjkDetail, { key: "r", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "pass" });
 
+  // Letters other than R/J/K take no Shift, and match an option whatever case its key is written in.
+  assert.deepEqual(handlePopupKey(detail, { key: "a", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "pass" });
+  assert.deepEqual(
+    handlePopupKey(detail, { key: "b", modifiers: {} }, [{ askKey: "ask-key-1", options: [{ key: "b", label: "lower" }] }], { editorFocused: false }),
+    { action: "select-option", key: "b" },
+  );
+
   // Enter drafts in detail view, ignores held key repeats, and preserves 1-9/Backspace/Esc.
   assert.deepEqual(handlePopupKey(detail, { key: "enter", modifiers: {} }, items, { editorFocused: false }), { action: "submit-detail" });
   assert.deepEqual(handlePopupKey(detail, { key: "enter", modifiers: {}, is_held: true }, items, { editorFocused: false }), { action: "noop" });
   assert.deepEqual(handlePopupKey(detail, { key: "enter", modifiers: { shift: true } }, items, { editorFocused: false }), { action: "pass" });
-  assert.deepEqual(handlePopupKey({ view: "list", cursorKey: "ask-key-1", selectedKey: null }, { key: "enter", modifiers: {}, is_held: true }, items, { editorFocused: false }), { action: "noop" });
+  // The list keeps its keys with and without Shift.
+  const list = { view: "list", cursorKey: "ask-key-1", selectedKey: null };
+  for (const modifiers of [{}, { shift: true }]) {
+    for (const [key, action, target] of [
+      ["j", "move-cursor", "ask-key-2"],
+      ["down", "move-cursor", "ask-key-2"],
+      ["k", "move-cursor", "ask-key-1"],
+      ["up", "move-cursor", "ask-key-1"],
+      ["enter", "open-detail", "ask-key-1"],
+    ]) {
+      assert.deepEqual(handlePopupKey(list, { key, modifiers }, items, { editorFocused: false }), { action, key: target });
+    }
+  }
   assert.deepEqual(handlePopupKey(detail, { key: "2", modifiers: {} }, items, { editorFocused: false }), { action: "open-detail", key: "ask-key-2" });
   assert.deepEqual(handlePopupKey(detail, { key: "backspace", modifiers: {} }, items, { editorFocused: false }), { action: "back" });
   assert.deepEqual(handlePopupKey(detail, { key: "escape", modifiers: {} }, items, { editorFocused: false }), { action: "close" });
@@ -1520,6 +1576,7 @@ test("FmDecisions detail keyboard flow selects options by letter, respects Shift
   assert.match(hint, /Shift\+R\/J\/K/);
   assert.match(hint, /j\/k/);
   assert.match(hint, /Enter Draft/);
+  assert.match(hint, /Cmd\+Enter Draft while writing/);
 
   // Plain 'a' chooses option A without focusing the free-text editor.
   app.press("a");
@@ -1549,6 +1606,7 @@ test("FmDecisions detail keyboard flow selects options by letter, respects Shift
   // Enter on an empty free-text row focuses the editor instead of drafting or failing.
   app.press("enter");
   assert.equal(app.view.editorFocused, true);
+  assert.match(app.byId("decision-detail-hint")?.text ?? "", /Enter New line · Cmd\+Enter Draft/);
   assert.deepEqual(app.pastedLines, []);
   // While editor is focused, letter/nav/number/Enter keys do not steal focus or draft.
   app.press("a");
@@ -1568,7 +1626,8 @@ test("FmDecisions detail keyboard flow selects options by letter, respects Shift
   assert.equal(app.view.draftInputs.get(app.view.selectedKey).choice, "R");
 
   // Held Enter repeat is swallowed and does not trigger drafting.
-  app.press("enter", {}, { is_held: true });
+  app.keyDown("enter", {}, { is_held: true });
+  app.keyUp("enter");
   await app.flush();
   assert.deepEqual(app.pastedLines, []);
 
@@ -1581,30 +1640,154 @@ test("FmDecisions detail keyboard flow selects options by letter, respects Shift
   assert.deepEqual(app.terminalKeys, []);
 });
 
-test("FmDecisions swallows repeated or held Enter while drafting/pasting so Enter never double-drafts", async () => {
-  let releaseCopy;
-  const copyGate = new Promise((r) => { releaseCopy = r; });
-  const app = await mountDecisions({
-    file: makeChatAsksJson([makeAsk({ id: "ask-enter-repeat" })]),
-    agentFocusMovesKeyboard: false,
-    execHandler: async (_cmd, args) => {
-      if (args.join(" ").includes('"$1" | pbcopy')) {
-        await copyGate;
-      }
-      return undefined;
+const enterPaths = {
+  preset: {
+    draft: "[Chat answer] ask-1: A Inline cell editor ",
+    prepare(app) { app.press("1"); app.press("a"); },
+    modifiers: {},
+  },
+  editor: {
+    draft: "[Chat answer] ask-1: my words ",
+    prepare(app) { app.press("1"); app.byId("decision-free-choice").click({}, app.cx); app.typeFreeText("my words"); },
+    modifiers: { platform: true },
+  },
+};
+
+test("a draft started with Enter or editor Cmd+Enter moves no focus and pastes nothing until Enter is released", async () => {
+  for (const [name, { draft, prepare, modifiers }] of Object.entries(enterPaths)) {
+    const app = await mountDecisions({ file: twoAsks() });
+    prepare(app);
+    app.keyDown("enter", modifiers);
+    for (let i = 0; i < 3; i++) {
+      await app.flush();
+      app.keyDown("enter", modifiers, { is_held: true });
+    }
+    assert.deepEqual(app.commands, [], name);
+    assert.deepEqual(app.terminalKeys, [], name);
+    assert.notEqual(app.keyboard(), "t-firstmate", name);
+
+    // Cmd may be let go before Enter.
+    app.keyUp("enter", {});
+    await app.flush();
+    assert.deepEqual(app.pastedLines, [draft], name);
+    assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"], name);
+    assert.equal(app.focusedWhileEnterDown(), false, name);
+    assert.equal(app.pastedWhileEnterDown(), false, name);
+    assert.deepEqual(app.terminalKeys, [], name);
+  }
+});
+
+test("a draft whose Enter release is never seen is cancelled without focusing Firstmate, and can be retried", async () => {
+  for (const [name, { draft, prepare, modifiers }] of Object.entries(enterPaths)) {
+    for (const retry of ["enter", "button"]) {
+      const app = await mountDecisions({ file: twoAsks() });
+      prepare(app);
+      app.keyDown("enter", modifiers);
+      app.keyUp("enter", modifiers, { delivered: false });
+      await app.flush();
+      assert.deepEqual(app.commands, [], name);
+      app.expireTimers(2000);
+      await app.flush();
+      assert.deepEqual(app.commands, [], name);
+      assert.equal(app.execCalls.some((c) => c.args.join(" ").includes("clipboard")), false, name);
+      assert.match(app.byId("decision-action-error")?.text ?? "", /Enter was not seen released, so nothing was drafted/, name);
+      assert.equal(app.keyboard(), "popup", name);
+
+      if (retry === "enter") app.press("enter");
+      else app.byId("decision-draft-submit").click({}, app.cx);
+      await app.flush();
+      assert.deepEqual(app.pastedLines, [draft], `${name} ${retry}`);
+      assert.deepEqual(app.terminalKeys, [], name);
+    }
+  }
+});
+
+test("a draft waiting for Enter's release is cancelled when its context changes", async () => {
+  const gone = makeChatAsksJson([makeAsk({ id: "ask-2", question: "Only second remains" })]);
+  const changes = {
+    back: (app) => app.press("backspace"),
+    "other question": (app) => app.press("2"),
+    "other choice": (app) => app.byId("decision-opt-B").click({}, app.cx),
+    "lost keyboard": (app) => app.clickTerminal(),
+    "editor opened": (app) => app.textareaState.focus(),
+    "question gone": async (app) => {
+      app.setNextFiles([gone]);
+      app.byId("decisions-refresh").click({}, app.cx);
+      await app.flush();
     },
-  });
-  app.press("1");
-  app.press("a");
-  app.press("enter");
-  // Repeat and held Enter presses while drafting/pasting are swallowed.
-  app.press("enter");
-  app.press("enter", {}, { is_held: true });
-  releaseCopy();
-  await app.flush();
-  assert.deepEqual(app.pastedLines, ["[Chat answer] ask-enter-repeat: A Inline cell editor "]);
-  assert.equal(app.commands.filter((c) => c.name === "terminal.paste").length, 1);
-  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+    closed: (app) => app.press("escape"),
+  };
+  for (const [name, { prepare, modifiers }] of Object.entries(enterPaths)) {
+    for (const [change, apply] of Object.entries(changes)) {
+      const app = await mountDecisions({ file: twoAsks() });
+      prepare(app);
+      app.keyDown("enter", modifiers);
+      await apply(app);
+      app.keyUp("enter", {});
+      app.expireTimers(2000);
+      await app.flush();
+      assert.equal(app.commands.some((c) => ["agent.focus", "terminal.paste"].includes(c.name)), false, `${name}: ${change}`);
+      assert.deepEqual(app.pastedLines, [], `${name}: ${change}`);
+    }
+  }
+});
+
+test("Enter pressed again while a draft is prepared starts no second draft and cancels it if still held", async () => {
+  for (const held of [false, true]) {
+    let open;
+    let gated = true;
+    const opened = new Promise((resolve) => { open = resolve; });
+    const app = await mountDecisions({
+      file: twoAsks(),
+      execHandler: async (_cmd, args) => { if (gated && args.join(" ").includes("fm-inbox.sh")) await opened; },
+    });
+    enterPaths.preset.prepare(app);
+    app.press("enter");
+    await app.flush();
+    app.keyDown("enter");
+    if (!held) app.keyUp("enter");
+    gated = false;
+    open();
+    await app.flush();
+    await app.flush();
+    assert.deepEqual(app.pastedLines, held ? [] : [enterPaths.preset.draft]);
+    assert.equal(app.commands.some((c) => c.name === "agent.focus"), !held);
+    assert.equal(app.focusedWhileEnterDown(), false);
+    assert.deepEqual(app.terminalKeys, []);
+  }
+});
+
+test("editor Enter writes a newline, and Cmd+Enter drafts the reply exactly as written before the chord", async () => {
+  for (const submitAddsNewline of [true, false]) {
+    for (const [text, cursor, drafted] of [
+      ["my words", 2, "my words"],
+      ["my words", 8, "my words"],
+      ["first\nsecond", 6, "first second"],
+      ["", 0, null],
+    ]) {
+      const app = await mountDecisions({ file: makeChatAsksJson([makeAsk({ id: "ask-free", options: [] })]), submitAddsNewline });
+      app.press("1");
+      app.press("enter");
+      app.typeFreeText(text);
+      app.textareaState.set_cursor(cursor);
+      app.press("enter", { platform: true });
+      await app.flush();
+      assert.deepEqual(app.pastedLines, drafted === null ? [] : [`[Chat answer] ask-free: ${drafted} `]);
+    }
+
+    const typed = await mountDecisions({ file: makeChatAsksJson([makeAsk({ id: "ask-free", options: [] })]), submitAddsNewline });
+    typed.press("1");
+    typed.press("enter");
+    typed.typeFreeText("onetwo");
+    typed.textareaState.set_cursor(3);
+    typed.press("enter");
+    await typed.flush();
+    assert.equal(typed.textareaState.value(), "one\ntwo");
+    assert.deepEqual(typed.commands, []);
+    typed.press("enter", { platform: true });
+    await typed.flush();
+    assert.deepEqual(typed.pastedLines, ["[Chat answer] ask-free: one two "]);
+  }
 });
 
 test("FmDecisions detail 1-9, Backspace, and Esc shortcuts remain intact outside the editor", async () => {
@@ -1619,75 +1802,49 @@ test("FmDecisions detail 1-9, Backspace, and Esc shortcuts remain intact outside
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });
 
-test("FmDecisions sizes List-first and detail containers to content height while preserving vertical scrolling for long fixtures", async () => {
-  const hasCall = (node, name, ...args) =>
-    node?.calls?.some((c) => c[0] === name && args.every((a, i) => c[i + 1] === a)) ?? false;
-  const assertFitChain = (app, viewId, scrollId, pinnedIds) => {
-    const root = app.byId("fm-decisions-root");
-    const view = app.byId(viewId);
-    const scroll = app.byId(scrollId);
-    assert.ok(root && view && scroll, `expected ${viewId} and ${scrollId}`);
-    assert.equal(hasCall(root, "w_full"), true);
-    assert.equal(hasCall(root, "min_h", 0), true);
-    assert.equal(hasCall(root, "size_full"), false);
-    assert.equal(hasCall(root, "h_full"), false);
+test("short and long lists and details draw every row and choice with their footer and draft button", async () => {
+  const options = Array.from({ length: 10 }, (_, i) => ({ key: String.fromCharCode(65 + i), label: `Option ${i + 1}` }));
+  const detail = "Extended context ".repeat(60).trim();
+  for (const count of [1, 16]) {
+    const asks = Array.from({ length: count }, (_, i) => makeAsk({ id: `ask-${i + 1}`, question: `Question ${i + 1}`, detail, options }));
+    const app = await mountDecisions({ file: makeChatAsksJson(asks) });
+    assert.deepEqual(app.byId("decisions-list-scroll").childIds, asks.map((x) => `decision-row-${x.id}`));
+    assert.ok(app.byId("decisions-list-footer"));
+    app.press("1");
+    assert.deepEqual(
+      app.byId("decision-detail-scroll").childIds.filter((id) => /^decision-(opt|free)/.test(id)),
+      [...options.map((o) => `decision-opt-${o.key}`), "decision-free-choice"],
+    );
+    assert.equal(app.byId("decision-detail-scroll").childIds.includes("decision-detail-footer"), false);
+    assert.ok(app.byId("decision-detail-footer"));
+    assert.ok(app.byId("decision-draft-submit"));
+  }
+});
 
-    assert.equal(hasCall(view, "w_full"), true);
-    assert.equal(hasCall(view, "flex_initial"), true);
-    assert.equal(hasCall(view, "min_h", 0), true);
-    assert.equal(hasCall(view, "flex_1"), false);
-    assert.equal(hasCall(view, "size_full"), false);
+test("keyboard choices and the editor are scrolled into view in detail", async () => {
+  for (const extra of [{}, { detail: null, recommended: null }]) {
+    const app = await mountDecisions({ file: makeChatAsksJson([makeAsk(extra)]) });
+    app.press("1");
+    app.press("b");
+    assert.equal(app.detailScrollTarget(), "decision-opt-B");
+    app.press("k");
+    assert.equal(app.detailScrollTarget(), "decision-opt-A");
+    app.press("j");
+    app.press("down");
+    assert.equal(app.detailScrollTarget(), "decision-free-editor");
+    app.press("up");
+    app.press("down");
+    app.view.detailScroll.scroll_to_item(0);
+    app.press("enter");
+    assert.equal(app.detailScrollTarget(), "decision-free-editor");
+    app.view.detailScroll.scroll_to_item(0);
+    app.typeFreeText("growing reply");
+    assert.equal(app.detailScrollTarget(), "decision-free-editor");
+  }
 
-    assert.equal(hasCall(scroll, "w_full"), true);
-    assert.equal(hasCall(scroll, "h_auto"), true);
-    assert.equal(hasCall(scroll, "flex_initial"), true);
-    assert.equal(hasCall(scroll, "min_h", 0), true);
-    assert.equal(hasCall(scroll, "overflow_y_scrollbar"), true);
-    assert.equal(hasCall(scroll, "flex_1"), false);
-    assert.equal(hasCall(scroll, "size_full"), false);
-
-    for (const id of pinnedIds) {
-      assert.equal(hasCall(app.byId(id), "flex_none"), true, `${id} should stay pinned`);
-    }
-  };
-
-  // Short list (1 waiting question) + short detail.
-  const shortApp = await mountDecisions({ file: makeChatAsksJson([makeAsk({ id: "ask-short" })]) });
-  assertFitChain(shortApp, "decisions-list-view", "decisions-list-scroll", ["decisions-header", "decisions-list-footer"]);
-  shortApp.press("1");
-  assertFitChain(shortApp, "decisions-detail-view", "decision-detail-scroll", [
-    "decisions-header",
-    "decision-back-bar",
-    "decision-detail-footer",
-  ]);
-
-  // Long list (16 waiting questions) + long detail (10 options + lengthy detail text) + gone-item detail.
-  const longOptions = Array.from({ length: 10 }, (_, i) => ({
-    key: String.fromCharCode(65 + i),
-    label: `Option ${String.fromCharCode(65 + i)} with detailed description for wrapping`,
-  }));
-  const longAsks = Array.from({ length: 16 }, (_, i) =>
-    makeAsk({
-      id: `ask-long-${String(i + 1).padStart(2, "0")}`,
-      question: `Long waiting question #${i + 1}`,
-      detail: "Extended context ".repeat(18).trim(),
-      options: longOptions,
-      recommended: "A",
-    }),
-  );
-  const longApp = await mountDecisions({ file: makeChatAsksJson(longAsks) });
-  assertFitChain(longApp, "decisions-list-view", "decisions-list-scroll", ["decisions-header", "decisions-list-footer"]);
-  longApp.press("1");
-  assertFitChain(longApp, "decisions-detail-view", "decision-detail-scroll", [
-    "decisions-header",
-    "decision-back-bar",
-    "decision-detail-footer",
-  ]);
-
-  // Gone detail state also uses content-fit scroll layout.
-  longApp.setNextFiles([makeChatAsksJson([])]);
-  longApp.press("r");
-  await longApp.flush();
-  assert.ok(longApp.byId("decision-gone"));
-  assertFitChain(longApp, "decisions-detail-view", "decision-detail-scroll", ["decisions-header", "decision-back-bar"]);
+  const free = await mountDecisions({ file: makeChatAsksJson([makeAsk({ options: [] })]) });
+  free.press("1");
+  free.press("enter");
+  assert.equal(free.keyboard(), "editor");
+  assert.equal(free.detailScrollTarget(), "decision-free-editor");
 });

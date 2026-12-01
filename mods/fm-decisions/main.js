@@ -35,6 +35,8 @@ const DATA_FONT = "Geist Mono";
 const MIN_GAP_MS = 1000;
 const REFRESH_FALLBACK_MS = 30000;
 const REFRESH_TIMEOUT_MS = 15000;
+const ENTER_RELEASE_TIMEOUT_MS = 2000;
+const DETAIL_FIRST_CHOICE_INDEX = 2;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
 const IMAGE_OR_FILE_CLIPBOARD_TYPE = /picture|PNG|TIFF|JPEG|GIF|PDF|BMP|jp2|heic|8BPS|icns|RTFD|furl|file|alias|«class fss »/i;
 
@@ -62,6 +64,9 @@ export default class FmDecisions extends View {
     this.draftError = "";
     this.drafting = false;
     this.pasting = false;
+    this.enterDown = false;
+    /** @type {(() => void) | null} */
+    this.enterReleased = null;
     /** @type {{ timer: any } | null} */
     this.activeRefresh = null;
     /** @type {any} */
@@ -79,6 +84,8 @@ export default class FmDecisions extends View {
 
     this.editorFocused = false;
     this.syncingInput = false;
+    /** @type {string | null} */
+    this.replyBeforeChange = null;
     this.replyInput = TextareaState.new({
       placeholder: "Write your reply… (multiple lines supported)",
       rows: 3,
@@ -96,8 +103,17 @@ export default class FmDecisions extends View {
     this.replyInput.on("change", (_e, cx) => {
       if (this.syncingInput || !this.selectedKey) return;
       const draft = this.draftInputs.get(this.selectedKey);
+      this.replyBeforeChange = draft.freeText;
       draft.freeText = this.replyInput.value();
+      this.scrollToChoice(this.selectedKey);
       cx.notify();
+    });
+    this.replyInput.on("submit", (e, cx) => {
+      if (e.secondary) {
+        this.undoSubmitNewline();
+        this.submitDetail(cx);
+      }
+      this.replyBeforeChange = null;
     });
 
     if (checking()) return;
@@ -115,6 +131,7 @@ export default class FmDecisions extends View {
     this.closed = true;
     this.activeRefresh?.timer?.cancel?.();
     this.activeRefresh = null;
+    this.enterReleased?.();
     try { this.stateWatch?.cancel?.(); } catch {}
     this.stateWatch = null;
     try { this.replyInput?.release?.(); } catch {}
@@ -136,12 +153,22 @@ export default class FmDecisions extends View {
 
   syncReplyInput(askKey) {
     const draft = this.draftInputs.get(askKey);
+    this.replyBeforeChange = null;
     this.syncingInput = true;
     try {
       this.replyInput.set_value(draft.freeText);
     } finally {
       this.syncingInput = false;
     }
+  }
+
+  undoSubmitNewline() {
+    const draft = this.draftInputs.get(this.selectedKey);
+    const cursor = this.replyInput.selected_range().start;
+    const withoutNewline = draft.freeText.slice(0, cursor).replace(/\n[ \t]*$/, "") + draft.freeText.slice(cursor);
+    if (withoutNewline !== this.replyBeforeChange) return;
+    draft.freeText = withoutNewline;
+    this.syncReplyInput(this.selectedKey);
   }
 
   startLiveSync(cx) {
@@ -292,21 +319,30 @@ export default class FmDecisions extends View {
   selectOption(askKey, choice, cx) {
     if (this.pasting) return;
     const draft = this.draftInputs.get(askKey);
-    if (!draft) return;
     draft.free = false;
     draft.choice = choice;
     this.releaseEditor();
+    this.scrollToChoice(askKey);
     cx.notify();
   }
 
   selectFreeText(askKey, cx) {
     if (this.pasting) return;
     const draft = this.draftInputs.get(askKey);
-    if (!draft) return;
     draft.free = true;
     draft.choice = "";
     this.replyInput.focus();
+    this.scrollToChoice(askKey);
     cx.notify();
+  }
+
+  scrollToChoice(askKey) {
+    const item = this.items.find((x) => x.askKey === askKey);
+    if (!item) return;
+    const { free, choice } = this.draftInputs.get(askKey);
+    const editorIndex = item.options.length ? item.options.length + 1 : 0;
+    const at = free ? editorIndex : item.options.findIndex((opt) => opt.key === choice);
+    this.detailScroll.scroll_to_item(DETAIL_FIRST_CHOICE_INDEX + at);
   }
 
   moveChoice(delta, cx) {
@@ -314,8 +350,7 @@ export default class FmDecisions extends View {
     const item = this.items.find((x) => x.askKey === this.selectedKey);
     if (!item) return;
     const draft = this.draftInputs.get(item.askKey);
-    if (!draft) return;
-    const options = item.options ?? [];
+    const options = item.options;
     const choices = [...options.map((opt) => ({ free: false, choice: opt.key })), { free: true, choice: "" }];
     const curIdx = draft.free ? options.length : options.findIndex((opt) => opt.key === draft.choice);
     const nextIdx =
@@ -329,6 +364,7 @@ export default class FmDecisions extends View {
     draft.choice = next.choice;
     // Keep keyboard focus on the popup while stepping through choices so k/Up can move back off the free-text row.
     this.releaseEditor();
+    this.scrollToChoice(item.askKey);
     cx.notify();
   }
 
@@ -337,17 +373,17 @@ export default class FmDecisions extends View {
     const item = this.items.find((x) => x.askKey === this.selectedKey);
     if (!item) return;
     const draft = this.draftInputs.get(item.askKey);
-    if (!draft) return;
     const formatted = formatChatAnswerDraft(item.id, {
       free: draft.free,
       choice: draft.choice,
-      options: item.options ?? [],
+      options: item.options,
       freeText: draft.freeText,
     });
     if (formatted.ok) {
-      this.draftReply(item, cx);
+      this.draftReply(item, cx, { viaEnter: true });
     } else if (draft.free) {
       this.replyInput.focus();
+      this.scrollToChoice(item.askKey);
       cx.notify();
     }
   }
@@ -472,7 +508,19 @@ export default class FmDecisions extends View {
     return cleanupError;
   }
 
-  draftReply(item, cx) {
+  async waitForEnterRelease(cx) {
+    if (!this.enterDown) return;
+    await new Promise((resolve) => {
+      const timer = cx.timer.after(ENTER_RELEASE_TIMEOUT_MS, () => this.enterReleased?.());
+      this.enterReleased = () => {
+        timer?.cancel?.();
+        this.enterReleased = null;
+        resolve(null);
+      };
+    });
+  }
+
+  draftReply(item, cx, { viaEnter = false } = {}) {
     if (this.drafting) return;
     // Captured before async lookup/paste so a file reorder or navigation during it cannot misroute.
     const { askKey, id } = item;
@@ -480,7 +528,7 @@ export default class FmDecisions extends View {
     const formatted = formatChatAnswerDraft(id, {
       free: draft.free,
       choice: draft.choice,
-      options: item.options ?? [],
+      options: item.options,
       freeText: draft.freeText,
     });
     if (!formatted.ok) {
@@ -491,6 +539,7 @@ export default class FmDecisions extends View {
 
     const enteredReplies = this.enteredReplies();
     this.drafting = true;
+    this.enterDown = viaEnter;
     this.draftError = "";
     this.releaseEditor();
     cx.notify();
@@ -505,6 +554,12 @@ export default class FmDecisions extends View {
       if (this.enteredReplies() !== enteredReplies) {
         throw new Error("A reply changed while drafting, so nothing was drafted. Check it, then try again.");
       }
+      if (viaEnter && (this.view !== "detail" || this.selectedKey !== askKey)) {
+        throw new Error("Another page was opened while drafting, so nothing was drafted.");
+      }
+      if (this.enterDown) {
+        throw new Error("Enter was not seen released, so nothing was drafted. Press Enter again without Cmd, or click Draft reply.");
+      }
       if (requirePopupFocus && !this.handle.is_focused()) {
         throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
       }
@@ -512,6 +567,11 @@ export default class FmDecisions extends View {
 
     cx.spawn(async (cx) => {
       try {
+        if (viaEnter) {
+          await this.waitForEnterRelease(cx);
+          if (this.closed) return;
+          assertSafe({ requirePopupFocus: true });
+        }
         const terminal = await this.firstmateTerminal();
         if (this.closed) return;
         if (!terminal) {
@@ -544,7 +604,14 @@ export default class FmDecisions extends View {
     });
   }
 
+  onKeyUp(e) {
+    if (e.key !== "enter") return;
+    this.enterDown = false;
+    this.enterReleased?.();
+  }
+
   onKeyDown(e, cx) {
+    if (e.key === "enter" && this.drafting) this.enterDown = true;
     const res = handlePopupKey(
       { view: this.view, cursorKey: this.cursorKey, selectedKey: this.selectedKey },
       e,
@@ -563,7 +630,7 @@ export default class FmDecisions extends View {
     } else if (res.action === "move-choice") {
       this.moveChoice(res.delta, cx);
     } else if (res.action === "select-option") {
-      if (this.selectedKey) this.selectOption(this.selectedKey, res.key, cx);
+      this.selectOption(this.selectedKey, res.key, cx);
     } else if (res.action === "submit-detail") {
       this.submitDetail(cx);
     } else if (res.action === "back") {
@@ -789,6 +856,7 @@ export default class FmDecisions extends View {
     return h_flex()
       .id(`decision-row-${item.id}`)
       .relative()
+      .flex_none()
       .w_full()
       .gap(10)
       .p(11)
@@ -906,10 +974,9 @@ export default class FmDecisions extends View {
     const body = v_flex()
       .id("decisions-list-scroll")
       .w_full()
-      .h_auto()
-      .flex_initial()
       .min_h(0)
-      .overflow_y_scrollbar()
+      .flex_shrink(1)
+      .overflow_y_scroll()
       .track_scroll(this.listScroll)
       .px(18)
       .py(14)
@@ -1049,10 +1116,9 @@ export default class FmDecisions extends View {
       const missingBody = v_flex()
         .id("decision-detail-scroll")
         .w_full()
-        .h_auto()
-        .flex_initial()
         .min_h(0)
-        .overflow_y_scrollbar()
+        .flex_shrink(1)
+        .overflow_y_scroll()
         .track_scroll(this.detailScroll)
         .px(20)
         .py(16)
@@ -1081,7 +1147,7 @@ export default class FmDecisions extends View {
     }
 
     const draft = this.draftInputs.get(item.askKey);
-    const options = item.options ?? [];
+    const options = item.options;
     const canDraft = !this.drafting && formatChatAnswerDraft(item.id, {
       free: draft.free,
       choice: draft.choice,
@@ -1093,31 +1159,10 @@ export default class FmDecisions extends View {
     const recMatched = recRaw ? options.find((o) => o.key === recRaw) : null;
     const recDisplay = recMatched ? `${recMatched.key} · ${recMatched.label}` : recRaw;
 
-    const sheet = v_flex()
-      .id("decision-detail-scroll")
-      .w_full()
-      .h_auto()
-      .flex_initial()
-      .min_h(0)
-      .overflow_y_scrollbar()
-      .track_scroll(this.detailScroll)
-      .px(18)
-      .py(12)
+    const question = v_flex()
+      .id("decision-question")
+      .flex_none()
       .gap(8)
-      .child(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .flex_wrap()
-          .child(
-            div()
-              .id("detail-ask-id")
-              .font_family(DATA_FONT)
-              .text_size(11)
-              .text_color(t.dim)
-              .child(item.id),
-          ),
-      )
       .child(
         div()
           .id("detail-title")
@@ -1179,11 +1224,7 @@ export default class FmDecisions extends View {
                 .child(recDisplay),
             ),
         ),
-      );
-
-    const formSection = v_flex()
-      .id("decision-reply-section")
-      .gap(8)
+      )
       .child(
         div()
           .text_size(12.5)
@@ -1192,129 +1233,145 @@ export default class FmDecisions extends View {
           .child(options.length ? "Choose a reply" : "Write a reply"),
       );
 
-    if (options.length) {
-      formSection.child(
-        v_flex()
-          .id("decision-options")
+    const sheet = v_flex()
+      .id("decision-detail-scroll")
+      .w_full()
+      .min_h(0)
+      .flex_shrink(1)
+      .overflow_y_scroll()
+      .track_scroll(this.detailScroll)
+      .px(18)
+      .py(12)
+      .gap(8)
+      .child(
+        h_flex()
+          .flex_none()
           .gap(6)
-          .children(
-            options.map((opt) => {
-              const selected = !draft.free && draft.choice === opt.key;
-              return h_flex()
-                .id(`decision-opt-${opt.key}`)
-                .gap(10)
-                .px(10)
-                .py(7)
-                .rounded(7)
-                .bg(selected ? t.selected : t.background)
-                .border(1)
-                .border_color(selected ? t.accent : t.border)
-                .items_start()
-                .cursor_pointer()
-                .role("radio_button")
-                .hover((s) => (selected ? s : s.bg(t.hover)))
-                .on_click((_e, cx) => this.selectOption(item.askKey, opt.key, cx))
-                .child(
-                  div()
-                    .flex_none()
-                    .w(16)
-                    .h(16)
-                    .mt(1)
-                    .rounded(8)
-                    .border(1)
-                    .border_color(selected ? t.accent : t.muted)
-                    .bg(selected ? t.accent : t.background)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(selected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
-                )
-                .child(
-                  div()
-                    .flex_none()
-                    .font_family(DATA_FONT)
-                    .text_size(11.5)
-                    .font_semibold()
-                    .text_color(selected ? t.accent : t.muted)
-                    .child(opt.key),
-                )
-                .child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .text_size(12.5)
-                    .text_color(t.foreground)
-                    .child(opt.label),
-                );
-            }),
+          .items_center()
+          .flex_wrap()
+          .child(
+            div()
+              .id("detail-ask-id")
+              .font_family(DATA_FONT)
+              .text_size(11)
+              .text_color(t.dim)
+              .child(item.id),
+          ),
+      )
+      .child(question);
+
+    sheet.children(
+      options.map((opt) => {
+        const selected = !draft.free && draft.choice === opt.key;
+        return h_flex()
+          .id(`decision-opt-${opt.key}`)
+          .flex_none()
+          .gap(10)
+          .px(10)
+          .py(7)
+          .rounded(7)
+          .bg(selected ? t.selected : t.background)
+          .border(1)
+          .border_color(selected ? t.accent : t.border)
+          .items_start()
+          .cursor_pointer()
+          .role("radio_button")
+          .hover((s) => (selected ? s : s.bg(t.hover)))
+          .on_click((_e, cx) => this.selectOption(item.askKey, opt.key, cx))
+          .child(
+            div()
+              .flex_none()
+              .w(16)
+              .h(16)
+              .mt(1)
+              .rounded(8)
+              .border(1)
+              .border_color(selected ? t.accent : t.muted)
+              .bg(selected ? t.accent : t.background)
+              .flex()
+              .items_center()
+              .justify_center()
+              .when(selected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
+          )
+          .child(
+            div()
+              .flex_none()
+              .font_family(DATA_FONT)
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(selected ? t.accent : t.muted)
+              .child(opt.key),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .text_size(12.5)
+              .text_color(t.foreground)
+              .child(opt.label),
+          );
+      }),
+    );
+
+    const freeSelected = draft.free;
+    if (options.length) {
+      sheet.child(
+        h_flex()
+          .id("decision-free-choice")
+          .flex_none()
+          .gap(10)
+          .px(10)
+          .py(7)
+          .rounded(7)
+          .bg(freeSelected ? t.selected : t.background)
+          .border(1)
+          .border_color(freeSelected ? t.accent : t.border)
+          .items_center()
+          .cursor_pointer()
+          .role("radio_button")
+          .hover((s) => (freeSelected ? s : s.bg(t.hover)))
+          .on_click((_e, cx) => this.selectFreeText(item.askKey, cx))
+          .child(
+            div()
+              .flex_none()
+              .w(16)
+              .h(16)
+              .rounded(8)
+              .border(1)
+              .border_color(freeSelected ? t.accent : t.muted)
+              .bg(freeSelected ? t.accent : t.background)
+              .flex()
+              .items_center()
+              .justify_center()
+              .when(freeSelected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
+          )
+          .child(div().text_size(12.5).text_color(t.foreground).child("Write my own reply")),
+      );
+    }
+    if (freeSelected) {
+      sheet.child(
+        div()
+          .id("decision-free-editor")
+          .flex_none()
+          .w_full()
+          .rounded(7)
+          .border(1)
+          .border_color(this.editorFocused ? t.accent : t.border)
+          .bg(t.background)
+          .p(6)
+          .child(
+            Textarea.new(this.replyInput)
+              .w_full()
+              .min_h(76)
+              .text_size(12.5)
+              .text_color(t.foreground),
           ),
       );
     }
 
-    const freeSelected = draft.free;
-    formSection.child(
-      v_flex()
-        .id("decision-free-wrap")
-        .gap(6)
-        .when(options.length > 0, (el) =>
-          el.child(
-            h_flex()
-              .id("decision-free-choice")
-              .gap(10)
-              .px(10)
-              .py(7)
-              .rounded(7)
-              .bg(freeSelected ? t.selected : t.background)
-              .border(1)
-              .border_color(freeSelected ? t.accent : t.border)
-              .items_center()
-              .cursor_pointer()
-              .role("radio_button")
-              .hover((s) => (freeSelected ? s : s.bg(t.hover)))
-              .on_click((_e, cx) => this.selectFreeText(item.askKey, cx))
-              .child(
-                div()
-                  .flex_none()
-                  .w(16)
-                  .h(16)
-                  .rounded(8)
-                  .border(1)
-                  .border_color(freeSelected ? t.accent : t.muted)
-                  .bg(freeSelected ? t.accent : t.background)
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .when(freeSelected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
-              )
-              .child(div().text_size(12.5).text_color(t.foreground).child("Write my own reply")),
-          ),
-        )
-        .when(freeSelected, (el) =>
-          el.child(
-            div()
-              .id("decision-free-editor")
-              .w_full()
-              .rounded(7)
-              .border(1)
-              .border_color(this.editorFocused ? t.accent : t.border)
-              .bg(t.background)
-              .p(6)
-              .child(
-                Textarea.new(this.replyInput)
-                  .w_full()
-                  .min_h(76)
-                  .text_size(12.5)
-                  .text_color(t.foreground),
-              ),
-          ),
-        ),
-    );
-
-    sheet.child(formSection);
-
-    const detailHint = options.length
-      ? "A–Z Choose (Shift+R/J/K for R/J/K) · j/k ↑/↓ Move · Enter Draft · r Refresh · Backspace · Esc"
-      : "Enter Edit/Draft · r Refresh · Backspace · Esc";
+    const detailHint = this.editorFocused
+      ? "Enter New line · Cmd+Enter Draft · Esc Close"
+      : `${options.length ? "A–Z Choose (Shift+R/J/K for R/J/K) · j/k ↑/↓ Move · " : ""}Enter Draft (or start writing) · Cmd+Enter Draft while writing · r Refresh · Backspace · Esc`;
 
     const detailFooter = h_flex()
       .id("decision-detail-footer")
@@ -1379,6 +1436,7 @@ export default class FmDecisions extends View {
       .text_color(t.foreground)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
+      .on_key_up((e) => this.onKeyUp(e))
       .child(this.renderHeader(t))
       .when(Boolean(this.error), (el) =>
         el.child(this.renderErrorBanner(

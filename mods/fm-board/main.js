@@ -2976,7 +2976,14 @@ export default class FmBoard extends View {
   /** @param {import("gpui-kit").Context} cx */
   focusBoardFromSearch(cx) {
     this.search.blur?.();
-    this.focusBoardKeys(cx);
+    this.keys.focus();
+    if (!this.focusMode) {
+      if (this.cards) {
+        const cards = this.boardCards();
+        if (!cards.some((c) => c.key === this.cursorId)) this.cursorId = cards[0]?.key ?? null;
+      } else this.pendingInitialCursor = true;
+    }
+    cx.notify();
   }
 
   /** @param {import("gpui-kit").Context} cx */
@@ -4512,7 +4519,7 @@ export default class FmBoard extends View {
     };
     return h_flex().id("kanban-search").flex_none().gap(4).items_center().flex_wrap()
       .on_key_down((e, cx) => {
-        if (e.key !== "escape" || e.modifiers?.control || e.modifiers?.platform || e.modifiers?.alt) return;
+        if (e.key !== "escape") return;
         const searchFocused = this.focusedInputs.has(this.search);
         if (this.query || this.search.value()) {
           this.clearSearch(cx);

@@ -86,6 +86,7 @@ async function mountBoard({
   const focused = [];
   const commands = [];
   const drafts = [];
+  const scrolls = [];
   const timers = [];
   const commandWaiters = [];
 
@@ -162,7 +163,7 @@ async function mountBoard({
     resizable_panel: element,
     Popover: { new: (popId) => element().popover_id(popId) },
     InputState: { new: input },
-    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    ScrollHandle: { new: () => ({ scroll_to_item(idx) { scrolls.push(idx); } }) },
     FolderViewer: class { constructor() { this.root = null; } close() { this.root = null; } },
     readProjectGit: async () => new Map(),
     props: () => ({ home: HOME, snapshot_file: snapshotFile, collapsed: [], ui }),
@@ -284,6 +285,7 @@ async function mountBoard({
     view,
     commands,
     drafts,
+    scrolls,
     get items() { return items; },
     get ids() { return items.map((x) => x.id); },
     find: (id) => findNode(tree, id),
@@ -531,6 +533,76 @@ test("nextCommand search focuses Search tasks in Kanban and Chains and Escape re
       assert.equal(b.view.search.value(), "");
       assert.equal(b.focusedOn("root"), true, `${viewMode}: Escape after search command focuses Board`);
       assert.ok(b.view.cursorId, `${viewMode}: Escape places Board cursor so navigation works immediately`);
+    } finally {
+      await b.closeCommands();
+    }
+  }
+});
+
+test("Escape from Search tasks keeps Inspector-revealed cards and the scroll position", async () => {
+  const b = await mountBoard();
+  try {
+    await b.sendCommand("focus");
+    for (let i = 0; i < 3; i++) b.dispatchKey("l");
+    assert.equal(b.view.cursorId, "maple-theme-tokens", "cursor starts in Working");
+    b.view.folded.add("card:maple-card-layout");
+    b.click("head-queued");
+    assert.ok(!b.ids.includes("list-queued"), "Queued starts collapsed");
+    b.click("dep-inspector-toggle");
+    const searches = {
+      empty: [],
+      typed: ["m", "a"],
+      submitted: ["m", "a", "enter"],
+    };
+    for (const [name, keys] of Object.entries(searches)) {
+      b.click("dep-node-maple-card-layout");
+      assert.ok(b.ids.includes("tag-maple-card-layout"), "the Inspector reveals the folded card");
+      b.scrolls.length = 0;
+
+      b.dispatchKey("/", {}, "/", "/");
+      for (const key of keys) b.dispatchKey(key, {}, key.length === 1 ? key : undefined);
+      b.dispatchKey("escape");
+      assert.ok(b.focusedOn("root"), `${name}: Escape focuses the Board`);
+      assert.ok(b.ids.includes("list-queued"), `${name}: revealed column stays open`);
+      assert.ok(b.ids.includes("tag-maple-card-layout"), `${name}: revealed card stays unfolded`);
+      assert.equal(b.view.cursorId, "maple-theme-tokens", `${name}: cursor is unchanged`);
+      assert.deepEqual(b.scrolls, [], `${name}: nothing scrolls`);
+    }
+  } finally {
+    await b.closeCommands();
+  }
+});
+
+test("Escape from Search tasks opened by mouse places the missing cursor without scrolling", async () => {
+  for (const viewMode of ["kanban", "chains"]) {
+    const b = await mountBoard({ ui: { viewMode } });
+    try {
+      assert.equal(b.view.cursorId, null);
+      b.view.search.focus();
+      b.dispatchKey("escape");
+      assert.ok(b.focusedOn("root"), `${viewMode}: Escape focuses the Board`);
+      assert.deepEqual(b.scrolls, [], `${viewMode}: nothing scrolls`);
+      assert.ok(b.ids.includes(`${viewMode === "chains" ? "chain-node" : "card"}-${b.view.cursorId}`), `${viewMode}: cursor is a drawn card`);
+    } finally {
+      await b.closeCommands();
+    }
+  }
+});
+
+test("modified Escape in Search tasks still clears the search before closing the Inspector", async () => {
+  for (const mod of ["control", "alt", "platform", "shift"]) {
+    const b = await mountBoard();
+    try {
+      b.click("dep-inspector-toggle");
+      b.view.search.focus();
+      for (const ch of "maple") b.dispatchKey(ch, {}, ch, ch);
+      b.dispatchKey("enter");
+      assert.equal(b.view.query, "maple");
+
+      b.dispatchKey("escape", { [mod]: true });
+      assert.equal(b.view.query, "", `${mod}-Escape clears the query`);
+      assert.equal(b.view.search.value(), "", `${mod}-Escape clears the field`);
+      assert.equal(b.view.inspectorOpen, true, `${mod}-Escape leaves the Inspector open`);
     } finally {
       await b.closeCommands();
     }

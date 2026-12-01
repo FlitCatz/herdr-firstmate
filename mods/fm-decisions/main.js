@@ -1,8 +1,9 @@
 // Independent List-first decision popup for the Board's pending captain holds.
-// Opened via `mod.open:fm-decisions` (Cmd+K or Command Palette). Reuses Firstmate's existing
-// fm-fleet-snapshot.sh read path and the Board's safe `[Board answer]` clipboard-draft route
-// without pressing Enter, merging PRs, or introducing any new storage or sync contract. Reply
-// state lives only as long as the open overlay.
+// Opened via `mod.open:fm-decisions` (optional Cmd+K or Command Palette). Mirrors fm-board's
+// existing `[Board answer]` clipboard-preserving draft-paste path locally because Herdr isolates
+// each mod directory (`resolves outside the application directory`). Reads fm-fleet-snapshot.sh,
+// drafts an unsent reply without pressing Enter or merging PRs, closes onto Firstmate input on
+// success, and adds no new storage, shared Board command, or sync contract.
 import { View, div } from "gpui-kit";
 import { ScrollHandle, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
@@ -22,7 +23,6 @@ import {
   handlePopupKey,
   normalizeHome,
   pendingDecisionsFromSnapshot,
-  reconcileTrackedDrafts,
   resolveHomeFromLayout,
 } from "./state.js";
 
@@ -56,10 +56,6 @@ export default class FmDecisions extends View {
     this.draftError = "";
     this.drafting = false;
     this.pasting = false;
-    /** @type {string | null} */
-    this.handoff = null;
-    /** @type {Set<string>} */
-    this.keysDown = new Set();
     /** @type {{ timer: any } | null} */
     this.activeRefresh = null;
     /** @type {any[]} */
@@ -74,8 +70,6 @@ export default class FmDecisions extends View {
 
     /** @type {Map<string, { choice: string, freeText: string }>} */
     this.draftInputs = new Map();
-    /** @type {Map<string, any>} */
-    this.trackedDrafts = new Map();
 
     this.editorFocused = false;
     this.syncingInput = false;
@@ -196,7 +190,6 @@ export default class FmDecisions extends View {
     this.generated = snapshot.generated ?? "";
     this.loaded = true;
     this.error = null;
-    this.trackedDrafts = reconcileTrackedDrafts(this.trackedDrafts, snapshot, null);
 
     // Keep cursor on a valid row in list view without altering selectedKey on detail view.
     if (this.items.length && !this.items.some((x) => x.holdKey === this.cursorKey)) {
@@ -229,7 +222,6 @@ export default class FmDecisions extends View {
       this.loading = false;
       this.lastRefresh = Date.now();
       this.error = "Refresh timed out";
-      this.trackedDrafts = reconcileTrackedDrafts(this.trackedDrafts, null, this.error);
       cx.notify();
     });
     cx.notify();
@@ -242,7 +234,6 @@ export default class FmDecisions extends View {
       } catch (e) {
         if (!isCurrent()) return;
         this.error = String(e?.message ?? e);
-        this.trackedDrafts = reconcileTrackedDrafts(this.trackedDrafts, null, this.error);
       }
       if (!isCurrent()) return;
       token.timer?.cancel?.();
@@ -329,9 +320,9 @@ export default class FmDecisions extends View {
     return null;
   }
 
-  // Copies the Board's clipboard-preserving draft paste; Herdr loads no module outside a mod's folder.
-  // `assertSafe` throws when the draft must not go in. Throws when nothing was inserted; returns the
-  // cleanup error, or "", once the draft is inserted.
+  // Popup-local mirror of fm-board's clipboard-preserving draft-paste path (Herdr refuses imports
+  // outside a mod's folder). `assertSafe` throws when the draft must not go in. Throws when
+  // nothing was inserted; returns the cleanup error, or "", once the draft is inserted.
   async pasteToFirstmate(terminal, line, cx, assertSafe) {
     this.pasting = true;
     let inserted = false;
@@ -405,16 +396,16 @@ export default class FmDecisions extends View {
         cleanupError = e instanceof Error ? e.message : String(e);
       } finally {
         this.pasting = false;
-        if (!this.closed && !this.editorFocused) this.handle.focus();
+        if (!this.closed && !this.editorFocused && (!inserted || cleanupError)) this.handle.focus();
       }
     }
     return cleanupError;
   }
 
   draftReply(item, cx) {
-    if (this.drafting || this.trackedDrafts.has(item.holdKey)) return;
+    if (this.drafting) return;
     // Captured before the async paste so a reorder or navigation during it cannot misroute.
-    const { holdKey, taskIds, members, title } = item;
+    const { holdKey, taskIds } = item;
     const draft = this.ensureDraftInput(holdKey, item);
     const formatted = formatAnswerDraft(taskIds, {
       choice: draft.choice,
@@ -451,23 +442,12 @@ export default class FmDecisions extends View {
         const snapshot = await this.loadSnapshot();
         if (this.closed) return;
         this.applySnapshot(snapshot);
+        assertSafe();
         const cleanupError = await this.pasteToFirstmate(terminal, formatted.terminalLine, cx, assertSafe);
         if (this.closed) return;
-        this.trackedDrafts.set(holdKey, {
-          holdKey,
-          taskIds,
-          members,
-          title,
-          displayReply: formatted.displayReply,
-          terminalLine: formatted.terminalLine,
-          multilineFlattened: formatted.multilineFlattened,
-          status: "drafted",
-          statusNote: "Drafted in Firstmate input — review and press Enter there to send",
-        });
-        if (this.editorFocused && this.selectedKey === holdKey) this.releaseEditor();
         if (!cleanupError) {
-          this.handoff = terminal;
-          this.completeHandoff(cx);
+          this.closeSelf();
+          run("agent.focus", { terminal });
         } else {
           this.draftError = `${taskIds.join(", ")}: draft placed in Firstmate input, but cleanup failed: ${cleanupError}`;
         }
@@ -475,35 +455,13 @@ export default class FmDecisions extends View {
         if (this.closed) return;
         this.draftError = `${taskIds.join(", ")}: ${e instanceof Error ? e.message : String(e)}`;
       } finally {
-        if (!this.handoff) this.drafting = false;
+        this.drafting = false;
         if (!this.closed) cx.notify();
       }
     });
   }
 
-  // Closes the popup onto Firstmate's input once no key is held, so a repeating key cannot follow
-  // the keyboard into the terminal. Stays open while an editor is in use.
-  completeHandoff(cx) {
-    if (this.keysDown.size) return;
-    const terminal = this.handoff;
-    this.handoff = null;
-    this.drafting = false;
-    if (this.handle.is_focused()) {
-      this.closeSelf();
-      run("agent.focus", { terminal });
-    } else {
-      cx.notify();
-    }
-  }
-
-  onKeyUp(e, cx) {
-    this.keysDown.delete(e.key);
-    if (this.handoff) this.completeHandoff(cx);
-  }
-
   onKeyDown(e, cx) {
-    // macOS reports no key-up for a key pressed with Cmd.
-    if (!e.modifiers?.platform) this.keysDown.add(e.key);
     const res = handlePopupKey(
       { view: this.view, cursorKey: this.cursorKey, selectedKey: this.selectedKey },
       e,
@@ -714,36 +672,9 @@ export default class FmDecisions extends View {
       .child(text);
   }
 
-  renderDraftStatusPill(id, tracked, t) {
-    if (!tracked) return null;
-    if (tracked.status === "recorded") {
-      return this.pill(id, "Recorded", t, {
-        color: t.ansi2,
-        bg: t.ansi2 + "1a",
-        border: t.ansi2 + "55",
-        strong: true,
-      });
-    }
-    if (tracked.status === "unconfirmed") {
-      return this.pill(id, "Unconfirmed", t, {
-        color: t.foreground,
-        bg: t.raised,
-        border: t.muted,
-        strong: true,
-      });
-    }
-    return this.pill(id, "Drafted · waiting", t, {
-      color: t.working,
-      bg: t.working + "1a",
-      border: t.working + "55",
-      strong: true,
-    });
-  }
-
   renderListRow(item, index, t) {
     const num = index + 1;
     const active = this.cursorKey === item.holdKey;
-    const tracked = this.trackedDrafts.get(item.holdKey) ?? null;
     const preview = item.decision?.question || item.holdReason;
     const showPreview = preview && preview !== item.title;
     const projectLabel = item.projects.length > 1
@@ -845,7 +776,6 @@ export default class FmDecisions extends View {
                   }),
                 ),
               )
-              .when(Boolean(tracked), (el) => el.child(this.renderDraftStatusPill(`decision-status-${item.stableKey}`, tracked, t)))
               .child(
                 div()
                   .font_family(DATA_FONT)
@@ -865,88 +795,7 @@ export default class FmDecisions extends View {
       );
   }
 
-  renderRecentReplies(t) {
-    const activeKeys = new Set(this.items.map((x) => x.holdKey));
-    const recent = [...this.trackedDrafts.values()].filter((d) => !activeKeys.has(d.holdKey));
-    if (!recent.length) return null;
-
-    return v_flex()
-      .id("decisions-recent")
-      .gap(6)
-      .pt(12)
-      .mt(6)
-      .border_t(1)
-      .border_color(t.border)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .child(
-            div()
-              .font_family(DATA_FONT)
-              .text_size(10.5)
-              .font_semibold()
-              .text_color(t.muted)
-              .child("RECENT REPLIES (THIS POPUP)"),
-          )
-          .child(
-            div()
-              .font_family(DATA_FONT)
-              .text_size(10.5)
-              .text_color(t.dim)
-              .child(`${recent.length}`),
-          ),
-      )
-      .children(
-        recent.map((d) =>
-          v_flex()
-            .id(`recent-reply-${d.holdKey}`)
-            .gap(4)
-            .p(10)
-            .rounded(7)
-            .bg(t.surface)
-            .border(1)
-            .border_color(d.status === "recorded" ? t.ansi2 + "55" : d.status === "unconfirmed" ? t.border : t.working + "55")
-            .child(
-              h_flex()
-                .gap(6)
-                .items_center()
-                .min_w(0)
-                .child(this.renderDraftStatusPill(`recent-pill-${d.holdKey}`, d, t))
-                .child(
-                  div()
-                    .min_w(0)
-                    .truncate()
-                    .text_size(12.5)
-                    .font_semibold()
-                    .text_color(t.foreground)
-                    .child(d.title || d.taskIds.join(", ")),
-                ),
-            )
-            .child(
-              div()
-                .text_size(11.5)
-                .text_color(t.muted)
-                .child(d.statusNote || "Reply status unconfirmed"),
-            )
-            .child(
-              div()
-                .px(8)
-                .py(5)
-                .rounded(5)
-                .bg(t.background)
-                .border_l(2)
-                .border_color(d.status === "recorded" ? t.ansi2 : t.muted)
-                .text_size(11.5)
-                .text_color(t.foreground)
-                .child(d.status === "recorded" ? d.recordedText : d.displayReply),
-            ),
-        ),
-      );
-  }
-
   renderListView(t) {
-    const recent = this.renderRecentReplies(t);
     const body = v_flex()
       .id("decisions-list-scroll")
       .flex_1()
@@ -1024,8 +873,6 @@ export default class FmDecisions extends View {
       body.children(this.items.map((item, idx) => this.renderListRow(item, idx, t)));
     }
 
-    if (recent) body.child(recent);
-
     const footer = h_flex()
       .id("decisions-list-footer")
       .flex_none()
@@ -1055,78 +902,9 @@ export default class FmDecisions extends View {
     return v_flex().id("decisions-list-view").flex_1().min_h(0).child(body).child(footer);
   }
 
-  renderDetailReceipt(tracked, t) {
-    const isRecorded = tracked.status === "recorded";
-    const isUnconfirmed = tracked.status === "unconfirmed";
-    const accent = isRecorded ? t.ansi2 : isUnconfirmed ? t.muted : t.working;
-    const boxBg = isUnconfirmed ? t.surface : accent + "14";
-    const boxBorder = isUnconfirmed ? t.border : accent + "55";
-    const heading = isRecorded
-      ? `Recorded in backlog (${tracked.recordedMode})`
-      : isUnconfirmed
-        ? "Reply status unconfirmed"
-        : "Drafted in Firstmate input · Not yet recorded";
-
-    return v_flex()
-      .id("decision-receipt")
-      .gap(6)
-      .p(10)
-      .rounded(8)
-      .bg(boxBg)
-      .border(1)
-      .border_color(boxBorder)
-      .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .justify_between()
-          .child(div().id("decision-receipt-heading").text_size(13.5).font_semibold().text_color(t.foreground).child(heading))
-          .child(this.renderDraftStatusPill("decision-receipt-pill", tracked, t)),
-      )
-      .child(
-        div()
-          .id("decision-receipt-note")
-          .text_size(12)
-          .text_color(t.muted)
-          .child(tracked.statusNote || "Waiting for authoritative backlog confirmation."),
-      )
-      .when(Boolean(tracked.multilineFlattened && !isRecorded), (el) =>
-        el.child(
-          div()
-            .text_size(11)
-            .text_color(t.dim)
-            .child("Line breaks were flattened to spaces in the terminal input so pasting could not press Enter."),
-        ),
-      )
-      .child(
-        v_flex()
-          .gap(3)
-          .p(9)
-          .rounded(6)
-          .bg(t.background)
-          .border_l(2)
-          .border_color(accent)
-          .child(
-            div()
-              .font_family(DATA_FONT)
-              .text_size(10)
-              .text_color(t.dim)
-              .child(isRecorded ? "RECORDED ANSWER" : "DRAFTED REPLY"),
-          )
-          .child(
-            div()
-              .id("decision-receipt-text")
-              .text_size(12.5)
-              .text_color(t.foreground)
-              .child(isRecorded ? tracked.recordedText : tracked.displayReply),
-          ),
-      );
-  }
-
   renderDetailView(t) {
     const idx = this.items.findIndex((x) => x.holdKey === this.selectedKey);
     const item = idx >= 0 ? this.items[idx] : null;
-    const tracked = this.selectedKey ? (this.trackedDrafts.get(this.selectedKey) ?? null) : null;
 
     const backBar = h_flex()
       .id("decision-back-bar")
@@ -1166,7 +944,7 @@ export default class FmDecisions extends View {
           .child(item ? `#${idx + 1} of ${this.items.length} · Backspace` : "Changed or no longer pending"),
       );
 
-    // If the selected hold left the pending list (recorded, reconciled, deferred, or vanished),
+    // If the selected hold left the pending list (answered, deferred, re-held, or vanished),
     // never silently swap to another hold under the user.
     if (!item) {
       const missingBody = v_flex()
@@ -1177,14 +955,8 @@ export default class FmDecisions extends View {
         .track_scroll(this.detailScroll)
         .px(20)
         .py(16)
-        .gap(12);
-
-      if (tracked) {
-        missingBody
-          .child(div().text_size(16).font_semibold().text_color(t.foreground).child(tracked.title || tracked.taskIds.join(", ")))
-          .child(this.renderDetailReceipt(tracked, t));
-      } else {
-        missingBody.child(
+        .gap(12)
+        .child(
           v_flex()
             .id("decision-gone")
             .gap(6)
@@ -1201,7 +973,6 @@ export default class FmDecisions extends View {
                 .child("This decision was replaced or is no longer in Answer now. Return to the inbox to inspect remaining holds."),
             ),
         );
-      }
 
       return v_flex().id("decisions-detail-view").flex_1().min_h(0).child(backBar).child(missingBody);
     }
@@ -1366,140 +1137,136 @@ export default class FmDecisions extends View {
         ),
       );
 
-    if (tracked) {
-      sheet.child(this.renderDetailReceipt(tracked, t));
-    } else {
-      const formSection = v_flex()
-        .id("decision-reply-section")
-        .gap(8)
-        .child(
-          div()
-            .text_size(12.5)
-            .font_semibold()
-            .text_color(t.foreground)
-            .child(options.length ? "Choose a reply" : "Write a reply"),
-        );
+    const formSection = v_flex()
+      .id("decision-reply-section")
+      .gap(8)
+      .child(
+        div()
+          .text_size(12.5)
+          .font_semibold()
+          .text_color(t.foreground)
+          .child(options.length ? "Choose a reply" : "Write a reply"),
+      );
 
-      if (options.length) {
-        formSection.child(
-          v_flex()
-            .id("decision-options")
-            .gap(6)
-            .children(
-              options.map((opt) => {
-                const selected = draft.choice === opt.label;
-                return h_flex()
-                  .id(`decision-opt-${opt.label}`)
-                  .gap(10)
-                  .px(10)
-                  .py(7)
-                  .rounded(7)
-                  .bg(selected ? t.selected : t.background)
-                  .border(1)
-                  .border_color(selected ? t.accent : t.border)
-                  .items_start()
-                  .cursor_pointer()
-                  .role("radio_button")
-                  .hover((s) => (selected ? s : s.bg(t.hover)))
-                  .on_click((_e, cx) => this.selectChoice(item.holdKey, opt.label, cx))
-                  .child(
-                    div()
-                      .flex_none()
-                      .w(16)
-                      .h(16)
-                      .mt(1)
-                      .rounded(8)
-                      .border(1)
-                      .border_color(selected ? t.accent : t.muted)
-                      .bg(selected ? t.accent : t.background)
-                      .flex()
-                      .items_center()
-                      .justify_center()
-                      .when(selected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
-                  )
-                  .child(
-                    div()
-                      .flex_none()
-                      .font_family(DATA_FONT)
-                      .text_size(11.5)
-                      .font_semibold()
-                      .text_color(selected ? t.accent : t.muted)
-                      .child(opt.label),
-                  )
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .text_size(12.5)
-                      .text_color(t.foreground)
-                      .child(opt.text),
-                  );
-              }),
-            ),
-        );
-      }
-
-      const freeSelected = draft.choice === "free";
+    if (options.length) {
       formSection.child(
         v_flex()
-          .id("decision-free-wrap")
+          .id("decision-options")
           .gap(6)
-          .when(options.length > 0, (el) =>
-            el.child(
-              h_flex()
-                .id("decision-opt-free")
+          .children(
+            options.map((opt) => {
+              const selected = draft.choice === opt.label;
+              return h_flex()
+                .id(`decision-opt-${opt.label}`)
                 .gap(10)
                 .px(10)
                 .py(7)
                 .rounded(7)
-                .bg(freeSelected ? t.selected : t.background)
+                .bg(selected ? t.selected : t.background)
                 .border(1)
-                .border_color(freeSelected ? t.accent : t.border)
-                .items_center()
+                .border_color(selected ? t.accent : t.border)
+                .items_start()
                 .cursor_pointer()
                 .role("radio_button")
-                .hover((s) => (freeSelected ? s : s.bg(t.hover)))
-                .on_click((_e, cx) => this.selectChoice(item.holdKey, "free", cx))
+                .hover((s) => (selected ? s : s.bg(t.hover)))
+                .on_click((_e, cx) => this.selectChoice(item.holdKey, opt.label, cx))
                 .child(
                   div()
                     .flex_none()
                     .w(16)
                     .h(16)
+                    .mt(1)
                     .rounded(8)
                     .border(1)
-                    .border_color(freeSelected ? t.accent : t.muted)
-                    .bg(freeSelected ? t.accent : t.background)
+                    .border_color(selected ? t.accent : t.muted)
+                    .bg(selected ? t.accent : t.background)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(freeSelected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
+                    .when(selected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
                 )
-                .child(div().text_size(12.5).text_color(t.foreground).child("Write my own reply")),
-            ),
-          )
-          .when(freeSelected, (el) =>
-            el.child(
-              div()
-                .id("decision-free-editor")
-                .w_full()
-                .rounded(7)
-                .border(1)
-                .border_color(this.editorFocused ? t.accent : t.border)
-                .bg(t.background)
-                .p(6)
                 .child(
-                  Textarea.new(this.replyInput)
-                    .w_full()
-                    .min_h(76)
+                  div()
+                    .flex_none()
+                    .font_family(DATA_FONT)
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(selected ? t.accent : t.muted)
+                    .child(opt.label),
+                )
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
                     .text_size(12.5)
-                    .text_color(t.foreground),
-                ),
-            ),
+                    .text_color(t.foreground)
+                    .child(opt.text),
+                );
+            }),
           ),
       );
-
-      sheet.child(formSection);
     }
+
+    const freeSelected = draft.choice === "free";
+    formSection.child(
+      v_flex()
+        .id("decision-free-wrap")
+        .gap(6)
+        .when(options.length > 0, (el) =>
+          el.child(
+            h_flex()
+              .id("decision-opt-free")
+              .gap(10)
+              .px(10)
+              .py(7)
+              .rounded(7)
+              .bg(freeSelected ? t.selected : t.background)
+              .border(1)
+              .border_color(freeSelected ? t.accent : t.border)
+              .items_center()
+              .cursor_pointer()
+              .role("radio_button")
+              .hover((s) => (freeSelected ? s : s.bg(t.hover)))
+              .on_click((_e, cx) => this.selectChoice(item.holdKey, "free", cx))
+              .child(
+                div()
+                  .flex_none()
+                  .w(16)
+                  .h(16)
+                  .rounded(8)
+                  .border(1)
+                  .border_color(freeSelected ? t.accent : t.muted)
+                  .bg(freeSelected ? t.accent : t.background)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .when(freeSelected, (dot) => dot.child(div().w(6).h(6).rounded(3).bg(t.accent_foreground))),
+              )
+              .child(div().text_size(12.5).text_color(t.foreground).child("Write my own reply")),
+          ),
+        )
+        .when(freeSelected, (el) =>
+          el.child(
+            div()
+              .id("decision-free-editor")
+              .w_full()
+              .rounded(7)
+              .border(1)
+              .border_color(this.editorFocused ? t.accent : t.border)
+              .bg(t.background)
+              .p(6)
+              .child(
+                Textarea.new(this.replyInput)
+                  .w_full()
+                  .min_h(76)
+                  .text_size(12.5)
+                  .text_color(t.foreground),
+              ),
+          ),
+        ),
+    );
+
+    sheet.child(formSection);
 
     const detailFooter = h_flex()
       .id("decision-detail-footer")
@@ -1519,15 +1286,13 @@ export default class FmDecisions extends View {
           .font_family(DATA_FONT)
           .text_size(10.5)
           .text_color(t.dim)
-          .child(`Drafts [Board answer] for ${item.taskIds.join(", ")} · never presses Enter or merges`),
+          .child(`Drafts unsent [Board answer] for ${item.taskIds.join(", ")} · never presses Enter or merges`),
       )
-      .when(!tracked, (el) =>
-        el.child(
-          this.button("decision-draft-submit", this.drafting ? "Drafting…" : "Draft reply", t, (cx) => this.draftReply(item, cx), {
-            primary: true,
-            disabled: !canDraft,
-          }),
-        ),
+      .child(
+        this.button("decision-draft-submit", this.drafting ? "Drafting…" : "Draft reply", t, (cx) => this.draftReply(item, cx), {
+          primary: true,
+          disabled: !canDraft,
+        }),
       );
 
     return v_flex()
@@ -1553,12 +1318,11 @@ export default class FmDecisions extends View {
       .text_color(t.foreground)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
-      .on_key_up((e, cx) => this.onKeyUp(e, cx))
       .child(this.renderHeader(t))
       .when(Boolean(this.error), (el) =>
         el.child(this.renderErrorBanner(
           "decisions-error-banner",
-          `Refresh failed: ${this.error}. Showing last known holds; reply recording is unconfirmed.`,
+          `Refresh failed: ${this.error}. Showing last known holds; current hold status is unconfirmed.`,
           t,
         )),
       )

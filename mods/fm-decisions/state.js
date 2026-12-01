@@ -1,11 +1,9 @@
-// Pure state, projection, draft-formatting, and receipt-reconciliation logic for fm-decisions.
-// Uses only the existing fm-fleet-snapshot.v1 contract — no new storage or sync schema.
+// Pure state, projection, draft-formatting, and keyboard navigation logic for fm-decisions.
+// Mirrors fm-board's actionable-hold classification and parser locally; uses only the existing
+// fm-fleet-snapshot.v1 contract with no new storage or sync schema.
 
 const CONTROL_AND_BREAKS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
-const HOLD_STAMP = /^Captain hold set:/;
 const RESOLUTION_HEADER = /^Resolution recorded by fm-(captain|decision)-hold\.$/;
-const ANSWER_MODES = new Set(["answered", "released"]);
-const RECONCILE_MODES = new Set(["reconciled", "forge-closed", "forge-released"]);
 
 /** @param {unknown} raw */
 export function normalizeHome(raw) {
@@ -130,41 +128,16 @@ function holdInstance(record) {
   ]);
 }
 
-/**
- * Reads the single resolution block fm-captain-hold prepended to the body a held task had when its
- * reply was drafted. The snapshot drops blank lines, so only that earlier body shows where the
- * block ends; returns null when the rest of the body is not exactly the earlier one.
- * @param {string[]} heldBody the held task's body lines without the leading hold stamp
- * @param {any} record
- */
-export function newResolution(heldBody, record) {
-  const lines = bodyLinesOf(record);
-  const added = lines.length - heldBody.length;
-  if (added < 5 || heldBody.some((l, i) => l !== lines[added + i])) return null;
-  const [header, digest, mode, label, ...text] = lines.slice(0, added);
-  if (!RESOLUTION_HEADER.test(header) || text.some((l) => RESOLUTION_HEADER.test(l))) return null;
-  if (!digest.startsWith("Decision digest: ") || !mode.startsWith("Resolution mode: ")) return null;
-  return { mode: mode.slice("Resolution mode: ".length), label, text };
-}
-
 function oneLine(text) {
   return text.replace(CONTROL_AND_BREAKS, " ").replace(/\s+/g, " ").trim();
-}
-
-// The recorded wording when it is the drafted reply, else "".
-function matchingAnswer(entry, text) {
-  const last = text[text.length - 1];
-  const selected = last.startsWith("Selected answer: ") ? last.slice("Selected answer: ".length) : "";
-  const decision = (selected ? text.slice(0, -1) : text).join("\n");
-  const drafted = [entry.displayReply, entry.terminalLine].map(oneLine);
-  return [selected, decision].find((t) => t && drafted.includes(oneLine(t))) ?? "";
 }
 
 /**
  * Projects live actionable captain holds from fm-fleet-snapshot.v1, ordered longest-waiting first
  * (matching the Board's waitingHolds order). Groups explicit `[topic=<slug>]` holds under one
  * stable identity while keeping all covered task IDs in backlog order. `stableKey` names the task
- * or topic; `holdKey` names this particular hold of it, so reply state never outlives the hold.
+ * or topic; `holdKey` names this particular hold of it, so unsent form state and fresh-snapshot
+ * revalidation never outlive the hold.
  * @param {any} snapshot
  * @param {number} [nowMs]
  */
@@ -193,7 +166,6 @@ export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
       stampMs: Number.isNaN(parsedStamp) ? Infinity : parsedStamp,
       backlogOrder: i,
       instance: holdInstance(record),
-      body: bodyLinesOf(record).filter((l, n) => n > 0 || !HOLD_STAMP.test(l)),
     });
   }
 
@@ -221,7 +193,7 @@ export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
       topic: leadDecision?.topic ?? null,
       taskIds: members.map((m) => m.id),
       title: leadDecision?.topic ? (leadDecision.question || first.title) : first.title,
-      members: members.map(({ id, title, holdReason, instance, body }) => ({ id, title, holdReason, instance, body })),
+      members: members.map(({ id, title, holdReason }) => ({ id, title, holdReason })),
       project: projects[0] ?? "",
       projects,
       priority,
@@ -244,19 +216,17 @@ export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
 
 /**
  * Formats a safe single-line `[Board answer]` draft for Firstmate's terminal input using stable
- * task IDs (never display numbers). Multiline free text is preserved in `displayReply` while
- * newlines/control characters are collapsed in `terminalLine` so pasting can never press Enter.
+ * task IDs (never display numbers). Newlines and control characters are collapsed to spaces so
+ * pasting can never press Enter.
  * @param {string[]} taskIds
  * @param {{ choice: string, options?: { label: string, text: string }[], freeText?: string }} input
  */
 export function formatAnswerDraft(taskIds, { choice, options = [], freeText = "" }) {
   const ids = Array.isArray(taskIds) ? taskIds.filter(Boolean) : [];
   if (!ids.length) return { ok: false, error: "No task identity available for this hold" };
-  const draft = (displayReply) => ({
+  const draft = (replyText) => ({
     ok: true,
-    displayReply,
-    terminalLine: `${`[Board answer] ${ids.join(", ")}: ${displayReply}`.replace(CONTROL_AND_BREAKS, " ").trim()} `,
-    multilineFlattened: /[\r\n\u2028\u2029]/.test(displayReply),
+    terminalLine: `${`[Board answer] ${ids.join(", ")}: ${replyText}`.replace(CONTROL_AND_BREAKS, " ").trim()} `,
   });
 
   if (choice === "free") {
@@ -268,83 +238,6 @@ export function formatAnswerDraft(taskIds, { choice, options = [], freeText = ""
   const opt = options.find((o) => o.label === choice);
   if (!opt) return { ok: false, error: "Choose an option or write a reply" };
   return draft(`${opt.label} (${opt.text})`);
-}
-
-function memberOutcome(entry, member, record, task) {
-  if (!record) return { kind: "missing", note: "No longer in backlog snapshot — recording unconfirmed" };
-  const reason = holdReasonOf(record);
-  // A done record keeps its last hold text but not the hold stamp.
-  if (reason && (reason !== member.holdReason || (record.state !== "done" && holdInstance(record) !== member.instance))) {
-    return { kind: "changed", note: "The hold was replaced after this draft — reply unconfirmed" };
-  }
-  if (isActionableHold(record, task)) return { kind: "waiting" };
-  if (record.state === "queued" && reason && (record.hold_kind === "future" || holdGroupOf(record) !== "now")) {
-    return { kind: "moved", note: "Hold moved to deferred or waiting — reply not recorded" };
-  }
-  const resolution = newResolution(member.body, record);
-  if (resolution && ANSWER_MODES.has(resolution.mode) && resolution.label === "Captain decision:") {
-    const text = matchingAnswer(entry, resolution.text);
-    if (text) return { kind: "recorded", mode: resolution.mode, text };
-    return { kind: "different", note: "The recorded answer does not match this draft — unconfirmed" };
-  }
-  if (resolution && RECONCILE_MODES.has(resolution.mode)) {
-    return { kind: "reconciled", note: `Closed via ${resolution.mode}, not a recorded captain answer — unconfirmed` };
-  }
-  return { kind: "missing", note: "No longer pending, but no new recorded answer receipt found — unconfirmed" };
-}
-
-/**
- * Reconciles drafted replies against the latest snapshot (or refresh error).
- * Only promotes a reply to `"recorded"` when every covered task carries a new `answered` or
- * `released` resolution of the drafted hold whose text is the drafted reply.
- * @param {Map<string, any>} trackedMap
- * @param {any} snapshot
- * @param {string | null} refreshError
- */
-export function reconcileTrackedDrafts(trackedMap, snapshot, refreshError) {
-  const next = new Map();
-  const tasks = new Map((snapshot?.tasks ?? []).map((t) => [t.id, t]));
-  const recordsById = new Map(
-    (snapshot?.backlog?.records ?? []).filter((r) => r?.structured && r.id).map((r) => [r.id, r]),
-  );
-
-  for (const [key, entry] of trackedMap) {
-    if (entry.status === "recorded" || entry.superseded) {
-      next.set(key, entry);
-      continue;
-    }
-    if (refreshError || !snapshot) {
-      next.set(key, {
-        ...entry,
-        statusNote: `Refresh failed (${refreshError || "no snapshot"}) — reply status unconfirmed`,
-      });
-      continue;
-    }
-
-    const results = entry.members.map((m) => memberOutcome(entry, m, recordsById.get(m.id), tasks.get(m.id)));
-    const changed = results.find((r) => r.kind === "changed");
-    if (changed) {
-      next.set(key, { ...entry, status: "unconfirmed", superseded: true, statusNote: changed.note });
-    } else if (results.every((r) => r.kind === "recorded")) {
-      const [first] = results;
-      next.set(key, {
-        ...entry,
-        status: "recorded",
-        recordedMode: first.mode,
-        recordedText: first.text,
-        statusNote: `Recorded in backlog (${first.mode})`,
-      });
-    } else if (results.some((r) => r.note)) {
-      next.set(key, { ...entry, status: "unconfirmed", statusNote: results.find((r) => r.note).note });
-    } else {
-      next.set(key, {
-        ...entry,
-        status: "drafted",
-        statusNote: "Drafted in Firstmate input — waiting for Enter and backlog recording",
-      });
-    }
-  }
-  return next;
 }
 
 /**

@@ -1,4 +1,6 @@
-// Behavioral tests for the independent fm-decisions popup mod (state, routing, reconciliation, and UI).
+// Behavioral tests for the independent fm-decisions popup mod (state, routing, and UI command sequences).
+// These tests model Herdr focus and commands with fictional fixtures; native paste delivery and
+// post-close focus in Herdr are outside what Node unit tests can prove.
 // Run with: node --test tests/decisions-popup.test.mjs
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -9,7 +11,6 @@ import {
   handlePopupKey,
   parseDecision,
   pendingDecisionsFromSnapshot,
-  reconcileTrackedDrafts,
   resolveHomeFromLayout,
   waitAge,
 } from "../mods/fm-decisions/state.js";
@@ -81,27 +82,6 @@ function resolution(mode, decision, { digest = "fictional-digest", selected = nu
 }
 
 const doneFields = { state: "done", hold_reason: null, hold_set: null, hold_bucket: null, captain_actionable: false };
-
-// The entry a popup tracks after drafting a reply to a pending item.
-function trackedFor(item, displayReply) {
-  return {
-    holdKey: item.holdKey,
-    taskIds: item.taskIds,
-    members: item.members,
-    title: item.title,
-    displayReply,
-    terminalLine: `[Board answer] ${item.taskIds.join(", ")}: ${displayReply} `,
-    status: "drafted",
-    statusNote: "",
-  };
-}
-
-function reconcileOne(before, displayReply, ...snapshots) {
-  const [item] = pendingDecisionsFromSnapshot(makeSnapshot(before), NOW_MS);
-  let tracked = new Map([[item.holdKey, trackedFor(item, displayReply)]]);
-  for (const records of snapshots) tracked = reconcileTrackedDrafts(tracked, makeSnapshot(records), null);
-  return tracked.get(item.holdKey);
-}
 
 test("resolveHomeFromLayout locates fm-board home prop without requiring a separate layout block", () => {
   const layout = {
@@ -229,7 +209,7 @@ test("pendingDecisionsFromSnapshot groups shared explicit topics under one stabl
   assert.equal(items[0].decision?.options.length, 2);
 });
 
-test("formatAnswerDraft routes by stable task IDs, preserves multiline display text, sanitizes terminal draft to one line, and blocks blanks", () => {
+test("formatAnswerDraft routes by stable task IDs, sanitizes multiline input to one line, and blocks blanks", () => {
   const options = [
     { label: "A", text: "Inline cell editor" },
     { label: "B", text: "Side-panel form" },
@@ -243,9 +223,7 @@ test("formatAnswerDraft routes by stable task IDs, preserves multiline display t
 
   const preset = formatAnswerDraft(["maple-cost-edit"], { choice: "B", options, freeText: "" });
   assert.equal(preset.ok, true);
-  assert.equal(preset.displayReply, "B (Side-panel form)");
   assert.equal(preset.terminalLine, "[Board answer] maple-cost-edit: B (Side-panel form) ");
-  assert.equal(preset.multilineFlattened, false);
 
   const multiline = formatAnswerDraft(["task-alpha", "task-beta"], {
     choice: "free",
@@ -253,12 +231,10 @@ test("formatAnswerDraft routes by stable task IDs, preserves multiline display t
     freeText: "Use option 2 for the pilot\nReview metrics after 3 days",
   });
   assert.equal(multiline.ok, true);
-  assert.equal(multiline.displayReply, "Use option 2 for the pilot\nReview metrics after 3 days");
   assert.equal(
     multiline.terminalLine,
     "[Board answer] task-alpha, task-beta: Use option 2 for the pilot Review metrics after 3 days ",
   );
-  assert.equal(multiline.multilineFlattened, true);
   assert.equal(multiline.terminalLine.includes("\n"), false);
   assert.equal(multiline.terminalLine.includes("\r"), false);
 });
@@ -290,89 +266,24 @@ test("handlePopupKey navigates by number outside the editor and passes digits th
   assert.deepEqual(cmd1, { action: "pass" });
 });
 
-test("a draft is recorded only by a new answer to the same hold with the drafted text", () => {
-  const body = ["Captain hold set: 2026-11-11T02:00:00Z", "Original task body line 1", "more body"];
-  const held = makeRecord({ body_lines: body });
-  const rest = body.slice(1);
-  const closed = (block, overrides = {}) => [makeRecord({ ...doneFields, body_lines: [...block, ...rest], ...overrides })];
-  const reply = "B (Side-panel form)";
-  const status = (records) => reconcileOne([held], reply, records).status;
-
-  for (const mode of ["answered", "released"]) {
-    const entry = reconcileOne([held], reply, closed(resolution(mode, [reply])));
-    assert.equal(entry.status, "recorded");
-    assert.equal(entry.recordedMode, mode);
-    assert.equal(entry.recordedText, reply, "the original task body is never part of the recorded text");
-  }
-  const selected = reconcileOne([held], reply, closed(resolution("answered", ["Captain answered in chat.", `Answer: ${reply}`], { selected: reply })));
-  assert.equal(selected.recordedText, reply);
-  assert.equal(status(closed(resolution("answered", ["[Board answer] maple-cost-edit: B (Side-panel form)"]))), "recorded");
-  assert.equal(status(closed(resolution("answered", [reply]), { hold_reason: held.hold_reason })), "recorded");
-
-  // A different response, a longer response, an edited body, another mode, or no block at all.
-  assert.equal(status(closed(resolution("answered", ["A (Inline cell editor)"]))), "unconfirmed");
-  assert.equal(status(closed(resolution("answered", ["A (Inline)"], { selected: "A (Inline)" }))), "unconfirmed");
-  assert.equal(status(closed(resolution("answered", [reply, "but not yet"]))), "unconfirmed");
-  assert.equal(status([makeRecord({ ...doneFields, body_lines: [...resolution("answered", [reply]), "edited body"] })]), "unconfirmed");
-  assert.equal(status(closed(resolution("reconciled", [reply]))), "unconfirmed");
-  assert.equal(status(closed([])), "unconfirmed");
-  assert.equal(status(closed([...resolution("answered", [reply]), ...resolution("reconciled", ["x"])])), "unconfirmed");
-  assert.equal(status([]), "unconfirmed", "a disappeared row");
-  assert.equal(status([makeRecord({ ...held, hold_bucket: "dated", hold_until: "2026-12-01" })]), "unconfirmed");
-
-  // The task body itself happens to contain the drafted words.
-  const lookalike = makeRecord({ body_lines: [body[0], "Selected answer: B (Side-panel form)"] });
-  const answeredA = makeRecord({ ...doneFields, body_lines: [...resolution("answered", ["A (Inline cell editor)"]), "Selected answer: B (Side-panel form)"] });
-  assert.equal(reconcileOne([lookalike], reply, [answeredA]).status, "unconfirmed");
-});
-
-test("a failed refresh never records a draft", () => {
-  const [item] = pendingDecisionsFromSnapshot(makeSnapshot([makeRecord()]), NOW_MS);
-  const tracked = new Map([[item.holdKey, trackedFor(item, "A (Inline cell editor)")]]);
-  const entry = reconcileTrackedDrafts(tracked, null, "snapshot exited 1").get(item.holdKey);
-  assert.equal(entry.status, "drafted");
-  assert.match(entry.statusNote, /Refresh failed.*unconfirmed/i);
-});
-
-test("an interrupted answer still under its hold stamp keeps waiting, then records", () => {
-  const reply = "A (Inline cell editor)";
-  const block = resolution("answered", [reply]);
-  const interrupted = makeRecord({ body_lines: ["Captain hold set: 2026-11-11T02:00:00Z", ...block] });
-  assert.equal(reconcileOne([makeRecord()], reply, [interrupted]).status, "drafted");
-  assert.equal(reconcileOne([makeRecord()], reply, [interrupted], [makeRecord({ ...doneFields, body_lines: block })]).status, "recorded");
-});
-
-test("a re-held task or changed question gets a new hold identity and its old draft stays unconfirmed", () => {
-  const reply = "A (Inline cell editor)";
-  const block = resolution("answered", [reply]);
+test("a re-held task, changed question, or changed topic membership gets a new hold identity", () => {
+  const block = resolution("answered", ["A (Inline cell editor)"]);
   const first = makeRecord();
   const reheld = makeRecord({ hold_set: "2026-11-11T04:00:00Z", body_lines: ["Captain hold set: 2026-11-11T04:00:00Z", ...block] });
   const reworded = makeRecord({ hold_reason: "Is the inline editor final? | A: Inline cell editor | B: No" });
   const unstamped = makeRecord({ hold_set: null, body_lines: [] });
   const unstampedReheld = makeRecord({ hold_set: null, body_lines: block });
-  const keyOf = (r) => pendingDecisionsFromSnapshot(makeSnapshot([r]), NOW_MS)[0].holdKey;
-  for (const [before, after] of [[first, reheld], [first, reworded], [unstamped, unstampedReheld]]) {
-    assert.notEqual(keyOf(before), keyOf(after));
-    assert.equal(reconcileOne([before], reply, [after]).status, "unconfirmed");
-  }
-  // Answering the reworded question with the same words does not confirm the earlier draft.
-  const answered = makeRecord({ ...doneFields, body_lines: block });
-  assert.equal(reconcileOne([first], reply, [reworded], [answered]).status, "unconfirmed");
-  assert.equal(reconcileOne([first], reply, [makeRecord({ ...answered, hold_reason: reworded.hold_reason })]).status, "unconfirmed");
-});
+  const keyOf = (...records) => pendingDecisionsFromSnapshot(makeSnapshot(records), NOW_MS)[0].holdKey;
 
-test("changed topic membership gets a new hold identity; every drafted task needs its own matching answer", () => {
+  assert.notEqual(keyOf(first), keyOf(reheld));
+  assert.notEqual(keyOf(first), keyOf(reworded));
+  assert.notEqual(keyOf(unstamped), keyOf(unstampedReheld));
+
   const topic = (id) => makeRecord({ id, hold_reason: "[topic=rollout] Choose | A: Canary | B: All" });
-  const items = (...records) => pendingDecisionsFromSnapshot(makeSnapshot(records), NOW_MS);
   const [a, b, c] = ["task-a", "task-b", "task-c"].map(topic);
-  const done = (id, text) => makeRecord({ id, ...doneFields, body_lines: resolution("answered", [text]) });
-  assert.notEqual(items(a, b)[0].holdKey, items(a, b, c)[0].holdKey);
-  assert.notEqual(items(a, b)[0].holdKey, items(b)[0].holdKey);
-  assert.equal(items(a, b)[0].holdKey, items(b, a)[0].holdKey, "backlog order is not identity");
-  const reply = "A (Canary)";
-  assert.equal(reconcileOne([a, b], reply, [done("task-a", reply), b]).status, "drafted");
-  assert.equal(reconcileOne([a, b], reply, [done("task-a", reply), done("task-b", "B (All)")]).status, "unconfirmed");
-  assert.equal(reconcileOne([a, b], reply, [done("task-a", reply), done("task-b", reply), c]).status, "recorded");
+  assert.notEqual(keyOf(a, b), keyOf(a, b, c));
+  assert.notEqual(keyOf(a, b), keyOf(b));
+  assert.equal(keyOf(a, b), keyOf(b, a), "backlog order is not identity");
 });
 
 // The Board's own functions, run from its source, as the oracle for the rules the popup copies.
@@ -431,7 +342,7 @@ test("the popup parses hold text and wait ages exactly as the Board does", async
 
 
 function makeElement() {
-  const node = { id: null, click: null, keyDown: null, kids: [], calls: [] };
+  const node = { id: null, click: null, keyDown: null, keyUp: null, kids: [], calls: [] };
   const self = new Proxy(node, {
     get(target, name) {
       if (name === "node") return target;
@@ -480,8 +391,6 @@ async function mountDecisions({
   clipboardTypes = "«class utf8», 18, string, 18",
   execHandler = null,
   stealKeyboard = false,
-  // Fails the clipboard restore, after which the popup stays open with the draft's receipt.
-  keepOpen = false,
 } = {}) {
   const stateMod = await import("../mods/fm-decisions/state.js");
   const source = (await readFile(new URL("mods/fm-decisions/main.js", repoRoot), "utf8"))
@@ -496,10 +405,9 @@ async function mountDecisions({
   const closedOverlays = [];
   const execCalls = [];
   const watches = [];
-  // A model of Herdr 0.1.18's focus, not a check of it: one surface holds the keyboard ("popup",
-  // "editor", "dialog" after a bare blur, or a terminal address). An open dialog keeps the keyboard
-  // across agent.focus, which moves the focused pane a moment later; closing it gives the keyboard
-  // to that pane. stealKeyboard models a Herdr that hands the terminal the keyboard instead.
+  // A local model of Herdr's focus/command flow for unit testing — not verification of native
+  // Herdr paste delivery or post-close focus. One surface holds the modeled keyboard ("popup",
+  // "editor", "dialog" after a bare blur, or a terminal address).
   let keyboard = null;
   let paneTerminal = "t-other";
   const terminalKeys = [];
@@ -600,7 +508,6 @@ async function mountDecisions({
       return { code: 0, stdout: "", stderr: "" };
     }
     if (cmd === "/usr/bin/env" && joined.includes("pbcopy < \"$1\"")) {
-      if (keepOpen) return { code: 1, stdout: "", stderr: "" };
       clipboardContent = "original clipboard";
       clipboardCount += 1;
       return { code: 0, stdout: "", stderr: "" };
@@ -635,13 +542,18 @@ async function mountDecisions({
           if (view.closed || stealKeyboard) setKeyboard(args.terminal);
         });
       }
-      // Pastes into the terminal holding the keyboard, else the focused pane.
+      // Models pasting into the focused terminal pane.
       if (name === "terminal.paste") {
         assert.equal(["popup", "editor", "dialog"].includes(keyboard) ? paneTerminal : keyboard, terminalId);
         pastedLines.push(clipboardContent);
       }
     },
-    closeOverlay: (id) => { closedOverlays.push(id); setKeyboard(paneTerminal); view.close(); },
+    closeOverlay: (id) => {
+      commands.push({ name: "closeOverlay", args: { id } });
+      closedOverlays.push(id);
+      setKeyboard(paneTerminal);
+      view.close();
+    },
     exec: defaultExec,
     watchFolder: () => {
       let resolveWatch;
@@ -681,19 +593,14 @@ async function mountDecisions({
     cx,
     flush,
     render: () => collectDrawn(view.render()),
-    recentPills: () => collectDrawn(view.render()).filter((x) => x.id?.startsWith("recent-pill-")).map((x) => x.text),
     clipboard: () => clipboardContent,
-    // Keys go to whichever surface holds the keyboard.
-    keyDown: (key) => {
+    // Routes keys in the model to whichever surface holds the modeled keyboard.
+    keyDown: (key, modifiers = {}) => {
       if (keyboard === "dialog") return;
       if (!["popup", "editor"].includes(keyboard)) { terminalKeys.push(key); return; }
-      collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyDown({ key, modifiers: {} }, cx);
+      collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyDown({ key, modifiers }, cx);
     },
-    keyUp: (key) => {
-      if (!["popup", "editor"].includes(keyboard)) return;
-      collectDrawn(view.render()).find((x) => x.id === "fm-decisions-root").keyUp({ key, modifiers: {} }, cx);
-    },
-    press(key) { this.keyDown(key); this.keyUp(key); },
+    press(key, modifiers = {}) { this.keyDown(key, modifiers); },
     terminalKeys,
     keyboard: () => keyboard,
     clickTerminal: () => setKeyboard(paneTerminal),
@@ -809,9 +716,10 @@ test("FmDecisions routes by stable task identity across reorder and never submit
 
   // Draft pasted into Firstmate input using stable task id, never hc send, never gh/git merge!
   assert.deepEqual(app.pastedLines, ["[Board answer] hold-pr-approval: A (Approve merge) "]);
-  assert.deepEqual(app.commands.map((c) => [c.name, c.args?.terminal]), [
+  assert.deepEqual(app.commands.map((c) => [c.name, c.args?.terminal ?? c.args?.id]), [
     ["agent.focus", "t-firstmate"],
     ["terminal.paste", undefined],
+    ["closeOverlay", "overlay-decisions-1"],
     ["agent.focus", "t-firstmate"],
   ]);
   // Every program the documented draft route and snapshot read may run, over the full argv.
@@ -833,19 +741,19 @@ test("FmDecisions routes by stable task identity across reorder and never submit
   assert.deepEqual([...new Set(shellWords)].filter((w) => !allowed.includes(w)), []);
   assert.ok(shellWords.includes("pbcopy"));
 
-  // Closes onto Firstmate's input with the draft unsent.
+  // Closes and requests focus on Firstmate's terminal with the draft unsent.
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
-  assert.equal(app.keyboard(), "t-firstmate");
+  assert.equal(app.clipboard(), "original clipboard");
   assert.deepEqual(app.terminalKeys, []);
 });
 
-test("FmDecisions handles multiline free text without editor digit hijacking and keeps no reply state after closing", async () => {
+test("FmDecisions handles multiline free text without editor digit hijacking, closes on success, and shows no drafted status on reopen", async () => {
   const snap = makeSnapshot([
     makeRecord({ id: "hold-1", title: "First question", hold_set: "2026-11-11T01:00:00Z" }),
     makeRecord({ id: "hold-2", title: "Second question", hold_set: "2026-11-11T02:00:00Z" }),
   ]);
 
-  const app = await mountDecisions({ snapshot: snap, keepOpen: true });
+  const app = await mountDecisions({ snapshot: snap });
   app.byId("fm-decisions-root").keyDown({ key: "2", modifiers: {} }, app.cx);
   app.byId("decision-opt-free").click({}, app.cx);
 
@@ -854,79 +762,53 @@ test("FmDecisions handles multiline free text without editor digit hijacking and
   app.byId("fm-decisions-root").keyDown({ key: "1", modifiers: {} }, app.cx);
   assert.equal(app.byId("detail-task-ids")?.text, "hold-2");
 
-  // Draft multiline reply -> single-line safe paste, multiline preserved in UI receipt.
+  // Draft multiline reply -> single-line safe paste and overlay closes cleanly.
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
   assert.deepEqual(app.pastedLines, [
     "[Board answer] hold-2: Line 1: keep the pilot flag Line 2: revisit after 2 days ",
   ]);
-  assert.equal(app.byId("decision-receipt-text")?.text, "Line 1: keep the pilot flag\nLine 2: revisit after 2 days");
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 
-  // Reply state lasts only as long as the open overlay.
-  app.view.close();
+  // Reopening before Firstmate records the answer still lists the hold with no drafted status and a blank editor.
   const reopened = await mountDecisions({ snapshot: snap });
+  assert.ok(reopened.byId("decision-row-task:hold-2"));
   assert.equal(reopened.byId("decision-status-task:hold-2"), undefined);
+  assert.equal(reopened.byId("decisions-recent"), undefined);
   reopened.press("2");
+  assert.equal(reopened.byId("decision-receipt"), undefined);
   assert.equal(reopened.textareaState.value(), "");
 });
 
-test("FmDecisions handles refresh failure, vanished row, and authoritative recording honestly", async () => {
+test("FmDecisions retains last known holds and surfaces an error banner when refresh fails", async () => {
   const initialSnap = makeSnapshot([
-    makeRecord({ id: "hold-recorded", title: "Will be answered", hold_set: "2026-11-11T01:00:00Z" }),
-    makeRecord({ id: "hold-vanished", title: "Will vanish", hold_set: "2026-11-11T02:00:00Z" }),
+    makeRecord({ id: "hold-one", title: "First pending hold", hold_set: "2026-11-11T01:00:00Z" }),
+    makeRecord({ id: "hold-two", title: "Second pending hold", hold_set: "2026-11-11T02:00:00Z" }),
   ]);
-  const afterSnap = makeSnapshot([
-    makeRecord({
-      id: "hold-recorded",
-      state: "done",
-      hold_reason: null,
-      hold_bucket: null,
-      captain_actionable: false,
-      body_lines: [
-        "Resolution recorded by fm-captain-hold.",
-        "Decision digest: digest-abc",
-        "Resolution mode: answered",
-        "Captain decision:",
-        "B (Side-panel form)",
-        "Selected answer: B (Side-panel form)",
-      ],
-    }),
-    // hold-vanished is omitted completely without any resolution receipt.
+  const updatedSnap = makeSnapshot([
+    makeRecord({ id: "hold-two", title: "Second pending hold", hold_set: "2026-11-11T02:00:00Z" }),
   ]);
 
   const app = await mountDecisions({
-    keepOpen: true,
-    snapshots: [initialSnap, initialSnap, initialSnap, new Error("snapshot exited 2"), afterSnap],
+    snapshots: [initialSnap, new Error("snapshot exited 2"), updatedSnap],
   });
 
-  // Draft replies for both holds.
-  app.byId("fm-decisions-root").keyDown({ key: "1", modifiers: {} }, app.cx);
-  app.byId("decision-opt-B").click({}, app.cx);
-  app.byId("decision-draft-submit").click({}, app.cx);
-  await app.flush();
-
-  app.byId("decision-back").click({}, app.cx);
-  app.byId("fm-decisions-root").keyDown({ key: "2", modifiers: {} }, app.cx);
-  app.byId("decision-opt-A").click({}, app.cx);
-  app.byId("decision-draft-submit").click({}, app.cx);
-  await app.flush();
-
-  // Trigger failing refresh -> error banner shown, last holds retained, neither marked recorded.
-  app.byId("decision-back").click({}, app.cx);
+  // Trigger failing refresh -> error banner shown, last known holds retained.
   app.byId("decisions-refresh").click({}, app.cx);
   await app.flush();
-  assert.ok(app.byId("decisions-error-banner"));
-  assert.equal(app.byId("decision-status-task:hold-recorded")?.text, "Drafted · waiting");
-  assert.equal(app.byId("decision-status-task:hold-vanished")?.text, "Drafted · waiting");
+  assert.match(app.byId("decisions-error-banner")?.text ?? "", /Refresh failed.*snapshot exited 2.*unconfirmed/i);
+  assert.ok(app.byId("decision-row-task:hold-one"));
+  assert.ok(app.byId("decision-row-task:hold-two"));
 
-  // Trigger succeeding refresh -> hold-recorded confirmed Recorded; hold-vanished marked Unconfirmed!
+  // Trigger succeeding refresh -> error banner clears and list updates to snapshot truth.
   app.byId("decisions-refresh").click({}, app.cx);
   await app.flush();
   assert.equal(app.byId("decisions-error-banner"), undefined);
-  assert.deepEqual(app.recentPills(), ["Recorded", "Unconfirmed"]);
+  assert.equal(app.byId("decision-row-task:hold-one"), undefined);
+  assert.ok(app.byId("decision-row-task:hold-two"));
 });
 
-test("FmDecisions refuses to mark drafted when Firstmate terminal is absent or the clipboard would not survive", async () => {
+test("FmDecisions stays open with an error when Firstmate terminal is absent or the clipboard would not survive", async () => {
   const snap = makeSnapshot([makeRecord({ id: "hold-err", title: "Error test" })]);
 
   const noTerm = await mountDecisions({ snapshot: snap, terminalId: null });
@@ -935,7 +817,8 @@ test("FmDecisions refuses to mark drafted when Firstmate terminal is absent or t
   noTerm.byId("decision-draft-submit").click({}, noTerm.cx);
   await noTerm.flush();
   assert.match(noTerm.byId("decision-action-error")?.text ?? "", /Could not find the live Firstmate terminal/i);
-  assert.equal(noTerm.byId("decision-receipt"), undefined);
+  assert.deepEqual(noTerm.closedOverlays, []);
+  assert.deepEqual(noTerm.pastedLines, []);
 
   // Clipboard classes pbpaste/pbcopy cannot restore; a URL type beside plain text is restorable.
   for (const types of ["TIFF picture, 1234", "«class PDF », 9, string, 3", "«class BMP », 9", "«class heic», 9",
@@ -946,7 +829,7 @@ test("FmDecisions refuses to mark drafted when Firstmate terminal is absent or t
     app.byId("decision-draft-submit").click({}, app.cx);
     await app.flush();
     assert.match(app.byId("decision-action-error")?.text ?? "", /Clipboard holds an image or file/i, types);
-    assert.equal(app.byId("decision-receipt"), undefined);
+    assert.deepEqual(app.closedOverlays, []);
     assert.deepEqual(app.pastedLines, []);
   }
   const url = await mountDecisions({ snapshot: snap, clipboardTypes: "«class urln», 9, string, 3" });
@@ -955,6 +838,7 @@ test("FmDecisions refuses to mark drafted when Firstmate terminal is absent or t
   url.byId("decision-draft-submit").click({}, url.cx);
   await url.flush();
   assert.equal(url.pastedLines.length, 1);
+  assert.deepEqual(url.closedOverlays, ["overlay-decisions-1"]);
 });
 
 test("FmDecisions resolves Firstmate home from layout() when opened via mod.open without props.home", async () => {
@@ -977,7 +861,7 @@ test("FmDecisions resolves Firstmate home from layout() when opened via mod.open
   assert.deepEqual(none.execCalls, []);
 });
 
-test("FmDecisions supports free-text-only holds, one draft per hold, and authoritative release receipts", async () => {
+test("FmDecisions supports free-text-only holds and closes cleanly after drafting", async () => {
   const initialSnap = makeSnapshot([
     makeRecord({
       id: "hold-free-only",
@@ -986,25 +870,8 @@ test("FmDecisions supports free-text-only holds, one draft per hold, and authori
       hold_set: "2026-11-11T01:00:00Z",
     }),
   ]);
-  const releasedSnap = makeSnapshot([
-    makeRecord({
-      id: "hold-free-only",
-      state: "queued",
-      hold_reason: null,
-      hold_kind: null,
-      hold_bucket: null,
-      captain_actionable: false,
-      body_lines: [
-        "Resolution recorded by fm-captain-hold.",
-        "Decision digest: digest-rel-1",
-        "Resolution mode: released",
-        "Captain decision:",
-        "Use 15m TTL Roll out to staging first",
-      ],
-    }),
-  ]);
 
-  const app = await mountDecisions({ keepOpen: true, snapshots: [initialSnap, initialSnap, releasedSnap] });
+  const app = await mountDecisions({ snapshot: initialSnap });
   app.byId("fm-decisions-root").keyDown({ key: "1", modifiers: {} }, app.cx);
   // Free-text-only hold shows editor directly without needing a preset toggle.
   assert.ok(app.byId("decision-free-editor"));
@@ -1016,17 +883,9 @@ test("FmDecisions supports free-text-only holds, one draft per hold, and authori
   app.typeFreeText("Use 15m TTL\nRoll out to staging first");
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
-  assert.ok(app.byId("decision-receipt"));
-
-  // The draft can only be appended to, so a drafted hold offers no second draft.
-  assert.equal(app.byId("decision-free-editor"), undefined);
-  assert.equal(app.byId("decision-draft-submit"), undefined);
-
-  // Authoritative release receipt confirms as Recorded.
-  app.byId("decisions-refresh").click({}, app.cx);
-  await app.flush();
-  assert.equal(app.byId("decision-receipt-pill")?.text, "Recorded");
-  assert.match(app.byId("decision-receipt-heading")?.text ?? "", /released/i);
+  assert.deepEqual(app.pastedLines, ["[Board answer] hold-free-only: Use 15m TTL Roll out to staging first "]);
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+  assert.deepEqual(app.commands.map((c) => c.name), ["agent.focus", "terminal.paste", "closeOverlay", "agent.focus"]);
 });
 
 test("FmDecisions initial load failure shows load-failed state instead of falsely claiming no pending holds", async () => {
@@ -1055,39 +914,36 @@ test("FmDecisions shows the complete hold reason, and each distinct reason of a 
   assert.equal(topic.byId("detail-hold-reason-3"), undefined);
 });
 
-test("FmDecisions presents a re-held task as a fresh hold with no inherited choice, text, or status", async () => {
+test("FmDecisions presents a re-held task as a fresh hold with no inherited unsent choice or text", async () => {
   const before = makeRecord({ id: "hold-again", title: "Ask again" });
   const block = resolution("released", ["A (Inline cell editor)"]);
-  const released = makeRecord({ id: "hold-again", title: "Ask again", hold_reason: null, hold_set: null, hold_bucket: null, body_lines: block });
   const reheld = makeRecord({
-    id: "hold-again", title: "Ask again", hold_set: "2026-11-11T04:00:00Z",
+    id: "hold-again",
+    title: "Ask again",
+    hold_set: "2026-11-11T04:00:00Z",
     body_lines: ["Captain hold set: 2026-11-11T04:00:00Z", ...block],
   });
-  const app = await mountDecisions({ keepOpen: true, snapshots: [makeSnapshot([before]), makeSnapshot([before]), makeSnapshot([released]), makeSnapshot([reheld])] });
+  const app = await mountDecisions({ snapshots: [makeSnapshot([before]), makeSnapshot([reheld]), makeSnapshot([reheld])] });
   app.press("1");
-  app.byId("decision-opt-A").click({}, app.cx);
-  app.byId("decision-draft-submit").click({}, app.cx);
-  await app.flush();
-  app.press("r");
-  await app.flush();
-  assert.equal(app.byId("decision-receipt-pill")?.text, "Recorded");
-  assert.equal(app.byId("decision-receipt-text")?.text, "A (Inline cell editor)");
+  app.byId("decision-opt-free").click({}, app.cx);
+  app.typeFreeText("draft for old hold");
 
-  app.press("r");
+  // Refresh brings the re-held instance -> old detail shows decision-gone, inbox opens fresh hold with empty draft.
+  app.byId("decisions-refresh").click({}, app.cx);
   await app.flush();
+  assert.ok(app.byId("decision-gone"));
   app.press("backspace");
-  assert.equal(app.byId("decision-status-task:hold-again"), undefined);
-  assert.deepEqual(app.recentPills(), ["Recorded"]);
   app.press("1");
-  assert.equal(app.byId("decision-receipt"), undefined);
   assert.equal(app.byId("decision-draft-submit")?.click, null, "no option is preselected");
+  assert.equal(app.textareaState.value(), "");
   app.byId("decision-opt-B").click({}, app.cx);
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
   assert.equal(app.pastedLines.at(-1), "[Board answer] hold-again: B (Side-panel form) ");
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });
 
-test("FmDecisions runs one draft at a time, stays open while pasting, and leaves another hold's page alone", async () => {
+test("FmDecisions runs one draft at a time and blocks navigation and closing until clipboard restore finishes", async () => {
   const snap = makeSnapshot([
     makeRecord({ id: "hold-1", hold_set: "2026-11-11T01:00:00Z" }),
     makeRecord({ id: "hold-2", hold_set: "2026-11-11T02:00:00Z" }),
@@ -1151,39 +1007,28 @@ function startDraft(app) {
   app.byId("decision-draft-submit").click({}, app.cx);
 }
 
-function pasteKeys(app, keys) {
-  return async (_cmd, args) => { if (args.join(" ").includes("pbcopy")) for (const key of keys) app().keyDown(key); };
-}
-
-test("a drafted reply closes the popup onto Firstmate's input, after which keys are the captain's own", async () => {
+test("a successful draft closes the popup and issues agent.focus for Firstmate without any held-key guard", async () => {
   const app = await mountDecisions({ snapshot: twoHolds() });
+  assert.equal(app.byId("fm-decisions-root").keyUp, null, "no on_key_up held-key machinery is registered");
+
+  // Unmatched keyDown events (e.g. Shift+symbol typing or missing keyUp) must never strand the popup open.
+  app.keyDown("!", { shift: true });
   startDraft(app);
   await app.flush();
+
   assert.equal(app.pastedLines.length, 1);
   assert.equal(app.clipboard(), "original clipboard");
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
-  assert.equal(app.keyboard(), "t-firstmate");
+  assert.deepEqual(app.commands.map((c) => [c.name, c.args?.terminal ?? c.args?.id]), [
+    ["agent.focus", "t-firstmate"],
+    ["terminal.paste", undefined],
+    ["closeOverlay", "overlay-decisions-1"],
+    ["agent.focus", "t-firstmate"],
+  ]);
   assert.deepEqual(app.terminalKeys, []);
 });
 
-test("a key held across the handoff keeps the popup open and never reaches Firstmate's input", async () => {
-  let app;
-  app = await mountDecisions({ snapshot: twoHolds(), execHandler: pasteKeys(() => app, ["enter", "3"]) });
-  startDraft(app);
-  await app.flush();
-  assert.equal(app.pastedLines.length, 1);
-  for (let i = 0; i < 3; i++) app.keyDown("enter");
-  app.keyUp("3");
-  assert.deepEqual(app.closedOverlays, [], "Enter is still held");
-  app.keyDown("enter");
-  app.keyUp("enter");
-  await app.flush();
-  assert.deepEqual(app.terminalKeys, []);
-  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
-  assert.equal(app.keyboard(), "t-firstmate");
-});
-
-test("a draft that fails leaves the popup usable and Firstmate's earlier input untouched", async () => {
+test("a draft that fails leaves the popup open and usable without pasting", async () => {
   for (const match of ["mktemp", '"$1" | pbcopy']) {
     const app = await mountDecisions({
       snapshot: twoHolds(),
@@ -1202,7 +1047,7 @@ test("a draft that fails leaves the popup usable and Firstmate's earlier input u
   }
 });
 
-test("nothing is pasted if a terminal takes the keyboard, and the popup takes it back", async () => {
+test("nothing is pasted if the modeled keyboard focus leaves the popup before paste, and the popup reclaims focus", async () => {
   let clicked;
   clicked = await mountDecisions({
     snapshot: twoHolds(),
@@ -1245,33 +1090,11 @@ test("a draft never takes the keyboard from an editor opened before the paste", 
     assert.equal(app.clipboard(), "original clipboard");
     assert.match(app.byId("decision-action-error")?.text ?? "", /^hold-1: A reply is being edited, so nothing was drafted/);
     assert.equal(app.textareaState.value(), "still typing");
+    assert.deepEqual(app.closedOverlays, []);
   }
 });
 
-test("a popup with another reply being edited stays open after a draft lands", async () => {
-  let app;
-  app = await mountDecisions({
-    snapshot: twoHolds(),
-    execHandler: async (_cmd, args) => {
-      const joined = args.join(" ");
-      if (joined.includes("fm-inbox.sh")) {
-        app.press("2");
-        app.byId("decision-opt-free").click({}, app.cx);
-        app.textareaState.blur();
-        app.view.handle.focus();
-      }
-      if (joined.includes('pbcopy < "$1"')) app.typeFreeText("still typing");
-    },
-  });
-  startDraft(app);
-  await app.flush();
-  assert.equal(app.pastedLines.length, 1);
-  assert.equal(app.keyboard(), "editor");
-  assert.deepEqual(app.closedOverlays, []);
-  assert.equal(app.byId("decision-draft-submit")?.text, "Draft reply");
-});
-
-test("a hold replaced or answered while its draft is prepared is never pasted", async () => {
+test("a hold replaced, answered, or removed while its draft is prepared is never pasted", async () => {
   const held = (overrides) => makeSnapshot([makeRecord({ id: "hold-1", ...overrides })]);
   const replacements = [
     held({ hold_set: "2026-11-11T04:00:00Z" }),
@@ -1284,6 +1107,7 @@ test("a hold replaced or answered while its draft is prepared is never pasted", 
     startDraft(lookup);
     await lookup.flush();
     assert.deepEqual(lookup.commands, [], "found by the fresh snapshot before focusing Firstmate");
+    assert.equal(lookup.execCalls.some((c) => c.args.join(" ").includes("clipboard info")), false);
 
     let late;
     let replaced = false;
@@ -1313,7 +1137,7 @@ test("a hold replaced or answered while its draft is prepared is never pasted", 
   assert.match(broken.byId("decision-action-error")?.text ?? "", /snapshot exited 1/);
 });
 
-test("an editor that stops being drawn gives the popup the keyboard", async () => {
+test("an editor that stops being drawn returns modeled keyboard focus to the popup", async () => {
   const app = await mountDecisions({
     snapshots: [twoHolds(), makeSnapshot([makeRecord({ id: "hold-2", hold_set: "2026-11-11T02:00:00Z" })])],
   });
@@ -1326,20 +1150,6 @@ test("an editor that stops being drawn gives the popup the keyboard", async () =
   assert.equal(app.keyboard(), "popup");
   app.press("backspace");
   assert.ok(app.byId("decisions-list-view"));
-
-  let own;
-  own = await mountDecisions({
-    snapshot: twoHolds(),
-    keepOpen: true,
-    execHandler: async (_cmd, args) => { if (args.join(" ").includes('pbcopy < "$1"')) own.textareaState.focus(); },
-  });
-  own.press("1");
-  own.byId("decision-opt-free").click({}, own.cx);
-  own.typeFreeText("my words");
-  own.byId("decision-draft-submit").click({}, own.cx);
-  await own.flush();
-  assert.ok(own.byId("decision-receipt"));
-  assert.equal(own.keyboard(), "popup");
 });
 
 test("the popup runs the same clipboard, focus, and paste commands as the Board's draft", async () => {
@@ -1390,9 +1200,10 @@ test("a draft's own focused editor does not block drafting it", async () => {
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
   assert.deepEqual(app.pastedLines, ["[Board answer] hold-1: my words "]);
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });
 
-test("a draft failure stays visible when its hold is replaced, on the list, and until the next draft", async () => {
+test("a draft failure stays visible when its hold is replaced, on the list, and clears on the next draft", async () => {
   const reheld = makeSnapshot([makeRecord({ id: "hold-1", hold_set: "2026-11-11T04:00:00Z" })]);
   let app;
   let failed = false;
@@ -1411,13 +1222,15 @@ test("a draft failure stays visible when its hold is replaced, on the list, and 
   const shown = () => app.byId("decision-action-error")?.text;
   assert.ok(app.byId("decision-gone"));
   assert.equal(shown(), "hold-1: Could not copy the reply draft");
+  assert.deepEqual(app.closedOverlays, []);
   app.press("backspace");
   assert.ok(app.byId("decisions-list-view"));
   assert.equal(shown(), "hold-1: Could not copy the reply draft");
   startDraft(app);
   assert.equal(shown(), undefined);
   await app.flush();
-  assert.equal(app.byId("decision-receipt-pill")?.text, "Drafted · waiting");
+  assert.deepEqual(app.pastedLines, ["[Board answer] hold-1: A (Inline cell editor) "]);
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });
 
 test("keyboard navigation scrolls the cursor row into view and opens each detail at its top", async () => {
@@ -1436,7 +1249,7 @@ test("keyboard navigation scrolls the cursor row into view and opens each detail
   assert.equal(app.view.listScroll.calls.at(-1), 2);
 });
 
-test("FmDecisions tells an inserted draft with failed clipboard cleanup from a draft that was never inserted", async () => {
+test("FmDecisions distinguishes an inserted draft whose clipboard cleanup failed from a draft that was never inserted", async () => {
   const snap = makeSnapshot([makeRecord({ id: "hold-1" })]);
   const draft = async (execHandler) => {
     const app = await mountDecisions({ snapshot: snap, execHandler });
@@ -1451,12 +1264,13 @@ test("FmDecisions tells an inserted draft with failed clipboard cleanup from a d
 
   const inserted = await draft(failing('pbcopy < "$1"'));
   assert.equal(inserted.pastedLines.length, 1);
-  assert.equal(inserted.byId("decision-receipt-pill")?.text, "Drafted · waiting");
+  assert.deepEqual(inserted.closedOverlays, [], "stays open so the clipboard cleanup error is visible");
   assert.match(inserted.byId("decision-action-error")?.text ?? "", /draft placed.*cleanup failed: Could not restore clipboard text/);
+  assert.equal(inserted.keyboard(), "popup");
 
   const rejected = await draft(failing('"$1" | pbcopy'));
   assert.deepEqual(rejected.pastedLines, []);
-  assert.equal(rejected.byId("decision-receipt"), undefined);
+  assert.deepEqual(rejected.closedOverlays, []);
   assert.match(rejected.byId("decision-action-error")?.text ?? "", /Could not copy the reply draft/);
   assert.ok(rejected.byId("decision-draft-submit")?.click, "the draft can be tried again");
 });

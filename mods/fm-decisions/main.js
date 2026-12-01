@@ -1,9 +1,10 @@
-// Independent List-first decision popup for the Board's pending captain holds.
-// Opened via `mod.open:fm-decisions` (optional Cmd+K or Command Palette). Mirrors fm-board's
-// existing `[Board answer]` clipboard-preserving draft-paste path locally because Herdr isolates
-// each mod directory (`resolves outside the application directory`). Reads fm-fleet-snapshot.sh,
-// drafts an unsent reply without pressing Enter or merging PRs, closes onto Firstmate input on
-// success, and adds no new storage, shared Board command, or sync contract.
+// Independent List-first decision popup for questions Firstmate is currently waiting on in chat.
+// Opened via `mod.open:fm-decisions` (optional Cmd+K or Command Palette). Reads only the main-owned
+// `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) file — not captain holds or Board snapshots.
+// Mirrors fm-board's existing clipboard-preserving draft-paste path locally because Herdr isolates
+// each mod directory (`resolves outside the application directory`). Drafts an unsent single-line
+// `[Chat answer] <id>: ... ` reply without pressing Enter or merging PRs, closes onto Firstmate
+// input on success, and adds no new storage, shared Board command, or sync contract.
 import { View, div } from "gpui-kit";
 import { ScrollHandle, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
@@ -13,24 +14,27 @@ import {
   focused,
   layout,
   props,
+  readTextFile,
   run,
   settings,
   theme,
   watchFolder,
 } from "herdr";
 import {
-  formatAnswerDraft,
+  formatChatAnswerDraft,
   handlePopupKey,
   normalizeHome,
-  pendingDecisionsFromSnapshot,
+  parseChatAsks,
   resolveHomeFromLayout,
 } from "./state.js";
 
+// Public-safe blank default; set locally to your Firstmate home path if opening the popup
+// without props.home or a layout fm-board block. Never commit a private path.
+const DEFAULT_HOME = "";
 const DATA_FONT = "Geist Mono";
 const MIN_GAP_MS = 1000;
 const REFRESH_FALLBACK_MS = 30000;
 const REFRESH_TIMEOUT_MS = 15000;
-const FM_EXEC_TIMEOUT_MS = 12000;
 const IMAGE_OR_FILE_CLIPBOARD_TYPE = /picture|PNG|TIFF|JPEG|GIF|PDF|BMP|jp2|heic|8BPS|icns|RTFD|furl|file|alias|«class fss »/i;
 
 function koreaTime(iso) {
@@ -45,21 +49,22 @@ export default class FmDecisions extends View {
     this.listScroll = ScrollHandle.new();
     this.detailScroll = ScrollHandle.new();
 
-    this.homePath = normalizeHome(props()?.home) || resolveHomeFromLayout(layout());
+    this.homePath = normalizeHome(props()?.home) || resolveHomeFromLayout(layout()) || normalizeHome(DEFAULT_HOME);
 
     this.items = [];
     this.loaded = false;
     this.loading = false;
+    this.pendingRefresh = false;
     this.lastRefresh = 0;
-    this.generated = "";
+    this.updated = "";
     this.error = null;
     this.draftError = "";
     this.drafting = false;
     this.pasting = false;
     /** @type {{ timer: any } | null} */
     this.activeRefresh = null;
-    /** @type {any[]} */
-    this.watchers = [];
+    /** @type {any} */
+    this.stateWatch = null;
     this.closed = false;
 
     this.view = "list";
@@ -109,10 +114,8 @@ export default class FmDecisions extends View {
     this.closed = true;
     this.activeRefresh?.timer?.cancel?.();
     this.activeRefresh = null;
-    for (const w of this.watchers) {
-      try { w?.cancel?.(); } catch {}
-    }
-    this.watchers = [];
+    try { this.stateWatch?.cancel?.(); } catch {}
+    this.stateWatch = null;
     try { this.replyInput?.release?.(); } catch {}
   }
 
@@ -122,14 +125,14 @@ export default class FmDecisions extends View {
     if (id) closeOverlay(id);
   }
 
-  ensureDraftInput(holdKey, item = null) {
-    let draft = this.draftInputs.get(holdKey);
+  ensureDraftInput(askKey, item = null) {
+    let draft = this.draftInputs.get(askKey);
     if (!draft) {
       // No preselected preset option; when there are no preset options at all, open directly to free text.
-      const hasOptions = (item?.decision?.options?.length ?? 0) > 0;
+      const hasOptions = (item?.options?.length ?? 0) > 0;
       draft = { choice: hasOptions ? "" : "free", freeText: "" };
-      this.draftInputs.set(holdKey, draft);
-    } else if (!draft.choice && item && !(item.decision?.options?.length > 0)) {
+      this.draftInputs.set(askKey, draft);
+    } else if (!draft.choice && item && !(item.options?.length > 0)) {
       draft.choice = "free";
     }
     return draft;
@@ -138,13 +141,13 @@ export default class FmDecisions extends View {
   enteredReplies() {
     return JSON.stringify(
       [...this.draftInputs]
-        .map(([holdKey, { choice, freeText }]) => [holdKey, choice, choice === "free" ? freeText : ""])
+        .map(([askKey, { choice, freeText }]) => [askKey, choice, choice === "free" ? freeText : ""])
         .filter(([, choice, text]) => choice !== "" && (choice !== "free" || text !== "")),
     );
   }
 
-  syncReplyInput(holdKey) {
-    const draft = this.draftInputs.get(holdKey);
+  syncReplyInput(askKey) {
+    const draft = this.draftInputs.get(askKey);
     this.syncingInput = true;
     try {
       this.replyInput.set_value(draft?.freeText ?? "");
@@ -159,21 +162,23 @@ export default class FmDecisions extends View {
       if (!this.closed) this.refresh(cx);
     });
     if (typeof watchFolder === "function") {
-      for (const dir of ["state", "data"]) {
-        cx.spawn(async (cx) => {
-          while (!this.closed) {
-            const watch = watchFolder(`${this.homePath}/${dir}`);
-            this.watchers.push(watch);
-            try {
-              const changed = await watch;
-              if (this.closed || !changed?.length) break;
-              this.refresh(cx);
-            } catch {
-              break;
+      const stateDir = `${this.homePath}/state`;
+      const asksPath = `${stateDir}/chat-asks.json`;
+      cx.spawn(async (cx) => {
+        while (!this.closed) {
+          const watch = watchFolder(stateDir);
+          this.stateWatch = watch;
+          try {
+            const changed = await watch;
+            if (this.closed || !changed?.length) break;
+            if (changed.some((p) => p === stateDir || p === asksPath || String(p).endsWith("/chat-asks.json"))) {
+              this.refresh(cx, { force: true });
             }
+          } catch {
+            break;
           }
-        });
-      }
+        }
+      });
     }
   }
 
@@ -182,32 +187,39 @@ export default class FmDecisions extends View {
     return exec("/usr/bin/env", [`FM_HOME=${root}`, `${root}/bin/${script}`, ...args], { cwd: root, ...opts });
   }
 
-  async loadSnapshot() {
+  async loadAsks() {
     if (!this.homePath) throw new Error("Firstmate home not configured");
-    const r = await this.fm("fm-fleet-snapshot.sh", ["--json"], { timeout: FM_EXEC_TIMEOUT_MS });
-    if (r.code !== 0) throw new Error(r.stderr?.trim() || `snapshot exited ${r.code}`);
-    const snapshot = JSON.parse(r.stdout);
-    if (snapshot?.schema !== "fm-fleet-snapshot.v1") {
-      throw new Error(`Unknown snapshot schema ${snapshot?.schema ?? "(none)"}`);
-    }
-    return snapshot;
+    const raw = await readTextFile(`${this.homePath}/state/chat-asks.json`);
+    const parsed = parseChatAsks(raw);
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed;
   }
 
-  applySnapshot(snapshot) {
-    this.items = pendingDecisionsFromSnapshot(snapshot, Date.now());
-    this.generated = snapshot.generated ?? "";
+  applyAsks({ asks, updated }) {
+    this.items = asks;
+    this.updated = updated ?? "";
     this.loaded = true;
     this.error = null;
 
     // Keep cursor on a valid row in list view without altering selectedKey on detail view.
-    if (this.items.length && !this.items.some((x) => x.holdKey === this.cursorKey)) {
-      this.moveCursor(this.items[0].holdKey);
+    if (this.items.length && !this.items.some((x) => x.askKey === this.cursorKey)) {
+      this.moveCursor(this.items[0].askKey);
     } else if (!this.items.length) {
       this.cursorKey = null;
     }
-    const activeItem = this.items.find((x) => x.holdKey === this.selectedKey);
+    const activeItem = this.items.find((x) => x.askKey === this.selectedKey);
     if (activeItem) this.ensureDraftInput(this.selectedKey, activeItem);
     else if (this.editorFocused) this.releaseEditor();
+  }
+
+  // On bad JSON, unknown schema, or read error, clear rows so stale asks are never shown.
+  applyLoadError(e) {
+    this.items = [];
+    this.updated = "";
+    this.loaded = true;
+    this.error = String(e?.message ?? e);
+    this.cursorKey = null;
+    if (this.editorFocused) this.releaseEditor();
   }
 
   // blur() alone leaves the keyboard with the dialog, where no popup key handler hears it.
@@ -218,8 +230,14 @@ export default class FmDecisions extends View {
   }
 
   refresh(cx, { force = false } = {}) {
-    if (this.loading || (!force && Date.now() - this.lastRefresh < MIN_GAP_MS)) return;
+    if (!this.homePath) return;
+    if (this.loading) {
+      if (force) this.pendingRefresh = true;
+      return;
+    }
+    if (!force && Date.now() - this.lastRefresh < MIN_GAP_MS) return;
     this.loading = true;
+    this.pendingRefresh = false;
     const token = { timer: null };
     this.activeRefresh = token;
     const isCurrent = () => !this.closed && this.activeRefresh === token;
@@ -229,19 +247,19 @@ export default class FmDecisions extends View {
       this.activeRefresh = null;
       this.loading = false;
       this.lastRefresh = Date.now();
-      this.error = "Refresh timed out";
+      this.applyLoadError("Refresh timed out");
       cx.notify();
     });
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const snapshot = await this.loadSnapshot();
+        const loaded = await this.loadAsks();
         if (!isCurrent()) return;
-        this.applySnapshot(snapshot);
+        this.applyAsks(loaded);
       } catch (e) {
         if (!isCurrent()) return;
-        this.error = String(e?.message ?? e);
+        this.applyLoadError(e);
       }
       if (!isCurrent()) return;
       token.timer?.cancel?.();
@@ -249,25 +267,29 @@ export default class FmDecisions extends View {
       this.loading = false;
       this.lastRefresh = Date.now();
       cx.notify();
+      if (this.pendingRefresh) {
+        this.pendingRefresh = false;
+        this.refresh(cx, { force: true });
+      }
     });
   }
 
-  moveCursor(holdKey) {
-    this.cursorKey = holdKey;
-    const idx = this.items.findIndex((x) => x.holdKey === holdKey);
+  moveCursor(askKey) {
+    this.cursorKey = askKey;
+    const idx = this.items.findIndex((x) => x.askKey === askKey);
     if (idx >= 0) this.listScroll.scroll_to_item(idx);
   }
 
-  openDetail(holdKey, cx) {
+  openDetail(askKey, cx) {
     if (this.pasting) return;
-    const item = this.items.find((x) => x.holdKey === holdKey);
+    const item = this.items.find((x) => x.askKey === askKey);
     if (!item) return;
-    this.selectedKey = holdKey;
-    this.cursorKey = holdKey;
+    this.selectedKey = askKey;
+    this.cursorKey = askKey;
     this.view = "detail";
     this.detailScroll.scroll_to_item(0);
-    this.ensureDraftInput(holdKey, item);
-    this.syncReplyInput(holdKey);
+    this.ensureDraftInput(askKey, item);
+    this.syncReplyInput(askKey);
     this.handle.focus();
     cx.notify();
   }
@@ -275,14 +297,14 @@ export default class FmDecisions extends View {
   goBack(cx) {
     if (this.pasting) return;
     this.view = "list";
-    this.moveCursor(this.items.some((x) => x.holdKey === this.selectedKey) ? this.selectedKey : this.cursorKey);
+    this.moveCursor(this.items.some((x) => x.askKey === this.selectedKey) ? this.selectedKey : this.cursorKey);
     this.releaseEditor();
     cx.notify();
   }
 
-  selectChoice(holdKey, choice, cx) {
+  selectChoice(askKey, choice, cx) {
     if (this.pasting) return;
-    const draft = this.ensureDraftInput(holdKey);
+    const draft = this.ensureDraftInput(askKey);
     draft.choice = choice;
     if (choice === "free") {
       this.replyInput.focus();
@@ -292,7 +314,7 @@ export default class FmDecisions extends View {
     cx.notify();
   }
 
-  // Resolves the verified live Firstmate terminal using the exact Board lock + hc + ps ancestry check.
+  // Popup-local mirror of fm-board's verified live Firstmate terminal lookup (lock + hc + ps).
   async firstmateTerminal() {
     try {
       if (!this.homePath) return null;
@@ -329,8 +351,10 @@ export default class FmDecisions extends View {
   }
 
   // Popup-local mirror of fm-board's clipboard-preserving draft-paste path (Herdr refuses imports
-  // outside a mod's folder). `assertSafe` throws when the draft must not go in. Throws when
-  // nothing was inserted; returns the cleanup error, or "", once the draft is inserted.
+  // outside a mod's folder). Checks popup focus before `agent.focus`; after `agent.focus`, relies
+  // on `focused()?.terminal === terminal` and clipboard conflict checks rather than requiring the
+  // popup handle to retain keyboard focus. Throws when nothing was inserted; returns cleanupError
+  // (or "") once the draft is inserted.
   async pasteToFirstmate(terminal, line, cx, assertSafe) {
     this.pasting = true;
     let inserted = false;
@@ -362,7 +386,7 @@ export default class FmDecisions extends View {
       if (types.some((x) => IMAGE_OR_FILE_CLIPBOARD_TYPE.test(x))) {
         throw new Error("Clipboard holds an image or file, so nothing was drafted. Paste it first, then try again.");
       }
-      assertSafe();
+      assertSafe({ requirePopupFocus: true });
       run("agent.focus", { terminal });
       await new Promise((resolve) => cx.timer.after(100, () => resolve(null)));
       if (focused()?.terminal !== terminal) throw new Error("Could not focus the Firstmate terminal");
@@ -383,7 +407,7 @@ export default class FmDecisions extends View {
       written = true;
       writtenCount = await pasteboardCount().catch(() => null);
       if (focused()?.terminal !== terminal) throw new Error("Firstmate terminal focus changed; try again");
-      assertSafe();
+      assertSafe({ requirePopupFocus: false });
       run("terminal.paste");
       inserted = true;
       await new Promise((resolve) => cx.timer.after(300, () => resolve(null)));
@@ -412,12 +436,12 @@ export default class FmDecisions extends View {
 
   draftReply(item, cx) {
     if (this.drafting) return;
-    // Captured before the async paste so a reorder or navigation during it cannot misroute.
-    const { holdKey, taskIds } = item;
-    const draft = this.ensureDraftInput(holdKey, item);
-    const formatted = formatAnswerDraft(taskIds, {
+    // Captured before async lookup/paste so a file reorder or navigation during it cannot misroute.
+    const { askKey, id } = item;
+    const draft = this.ensureDraftInput(askKey, item);
+    const formatted = formatChatAnswerDraft(id, {
       choice: draft.choice,
-      options: item.decision?.options ?? [],
+      options: item.options ?? [],
       freeText: draft.freeText,
     });
     if (!formatted.ok) {
@@ -432,16 +456,18 @@ export default class FmDecisions extends View {
     this.releaseEditor();
     cx.notify();
 
-    const assertSafe = () => {
+    const assertSafe = ({ requirePopupFocus = false } = {}) => {
       if (this.closed) throw new Error("The popup closed, so nothing was drafted.");
-      if (!this.items.some((x) => x.holdKey === holdKey)) {
-        throw new Error("The hold changed or is no longer pending, so nothing was drafted.");
+      if (!this.items.some((x) => x.askKey === askKey)) {
+        throw new Error("This question changed or is no longer waiting in chat, so nothing was drafted.");
       }
       if (this.editorFocused) throw new Error("A reply is being edited, so nothing was drafted. Finish it, then try again.");
       if (this.enteredReplies() !== enteredReplies) {
         throw new Error("A reply changed while drafting, so nothing was drafted. Check it, then try again.");
       }
-      if (!this.handle.is_focused()) throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
+      if (requirePopupFocus && !this.handle.is_focused()) {
+        throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
+      }
     };
 
     cx.spawn(async (cx) => {
@@ -451,21 +477,28 @@ export default class FmDecisions extends View {
         if (!terminal) {
           throw new Error("Could not find the live Firstmate terminal; nothing was drafted.");
         }
-        const snapshot = await this.loadSnapshot();
+        let loaded;
+        try {
+          loaded = await this.loadAsks();
+        } catch (e) {
+          if (this.closed) return;
+          this.applyLoadError(e);
+          throw e;
+        }
         if (this.closed) return;
-        this.applySnapshot(snapshot);
-        assertSafe();
+        this.applyAsks(loaded);
+        assertSafe({ requirePopupFocus: true });
         const cleanupError = await this.pasteToFirstmate(terminal, formatted.terminalLine, cx, assertSafe);
         if (this.closed) return;
         if (!cleanupError) {
           this.closeSelf();
           run("agent.focus", { terminal });
         } else {
-          this.draftError = `${taskIds.join(", ")}: draft placed in Firstmate input, but cleanup failed: ${cleanupError}`;
+          this.draftError = `${id}: draft placed in Firstmate input, but cleanup failed: ${cleanupError}`;
         }
       } catch (e) {
         if (this.closed) return;
-        this.draftError = `${taskIds.join(", ")}: ${e instanceof Error ? e.message : String(e)}`;
+        this.draftError = `${id}: ${e instanceof Error ? e.message : String(e)}`;
       } finally {
         this.drafting = false;
         if (!this.closed) cx.notify();
@@ -541,11 +574,13 @@ export default class FmDecisions extends View {
   }
 
   renderHeader(t) {
-    const countText = this.loaded
-      ? `${this.items.length} pending`
-      : this.loading
-        ? "Loading…"
-        : "Pending holds";
+    const countText = this.error
+      ? "Unavailable"
+      : this.loaded
+        ? `${this.items.length} waiting`
+        : this.loading
+          ? "Loading…"
+          : "Waiting in chat";
     const metaRight = this.error
       ? this.pill("decisions-refresh-error", "Update failed", t, {
           color: t.ansi1,
@@ -553,13 +588,13 @@ export default class FmDecisions extends View {
           border: t.ansi1 + "55",
           strong: true,
         })
-      : this.generated
+      : this.updated
         ? div()
             .id("decisions-updated")
             .font_family(DATA_FONT)
             .text_size(10.5)
             .text_color(t.dim)
-            .child(`Updated ${koreaTime(this.generated)}`)
+            .child(`Updated ${koreaTime(this.updated)}`)
         : null;
 
     return h_flex()
@@ -607,7 +642,7 @@ export default class FmDecisions extends View {
                   .text_size(15)
                   .font_semibold()
                   .text_color(t.foreground)
-                  .child("Captain's Call"),
+                  .child("Chat Questions"),
               )
               .child(
                 div()
@@ -615,7 +650,7 @@ export default class FmDecisions extends View {
                   .font_family(DATA_FONT)
                   .text_size(11)
                   .text_color(t.dim)
-                  .child(`Board captain holds · ${countText}`),
+                  .child(`Firstmate chat · ${countText}`),
               ),
           ),
       )
@@ -640,7 +675,7 @@ export default class FmDecisions extends View {
               .cursor_pointer()
               .role("button")
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("Refresh pending captain holds (r)")
+              .tooltip("Refresh chat questions (r)")
               .on_click((_e, cx) => this.refresh(cx, { force: true }))
               .child(this.loading ? "Refreshing…" : "Refresh"),
           )
@@ -686,15 +721,10 @@ export default class FmDecisions extends View {
 
   renderListRow(item, index, t) {
     const num = index + 1;
-    const active = this.cursorKey === item.holdKey;
-    const preview = item.decision?.question || item.holdReason;
-    const showPreview = preview && preview !== item.title;
-    const projectLabel = item.projects.length > 1
-      ? `${item.projects[0]} +${item.projects.length - 1}`
-      : (item.project || "Firstmate");
+    const active = this.cursorKey === item.askKey;
 
     return h_flex()
-      .id(`decision-row-${item.stableKey}`)
+      .id(`decision-row-${item.id}`)
       .relative()
       .w_full()
       .gap(10)
@@ -708,10 +738,10 @@ export default class FmDecisions extends View {
       .cursor_pointer()
       .role("button")
       .hover((s) => (active ? s : s.bg(t.hover)))
-      .on_click((_e, cx) => this.openDetail(item.holdKey, cx))
+      .on_click((_e, cx) => this.openDetail(item.askKey, cx))
       .child(
         div()
-          .id(`decision-bar-${item.stableKey}`)
+          .id(`decision-bar-${item.id}`)
           .absolute()
           .left(0)
           .top(0)
@@ -747,20 +777,21 @@ export default class FmDecisions extends View {
           .gap(5)
           .child(
             div()
-              .id(`decision-row-title-${item.stableKey}`)
+              .id(`decision-row-title-${item.id}`)
               .text_size(13.5)
               .font_semibold()
               .text_color(t.foreground)
-              .child(item.title),
+              .child(item.question),
           )
-          .when(Boolean(showPreview), (el) =>
+          .when(Boolean(item.detail), (el) =>
             el.child(
               div()
+                .id(`decision-row-detail-${item.id}`)
                 .min_w(0)
                 .truncate()
                 .text_size(12)
                 .text_color(t.muted)
-                .child(preview),
+                .child(item.detail),
             ),
           )
           .child(
@@ -768,32 +799,33 @@ export default class FmDecisions extends View {
               .gap(6)
               .items_center()
               .flex_wrap()
-              .child(this.pill(`decision-proj-${item.stableKey}`, projectLabel, t, { color: t.foreground, bg: t.surface, border: t.border }))
-              .when(item.priority !== null, (el) =>
+              .when(item.options.length > 0, (el) =>
                 el.child(
-                  this.pill(`decision-prio-${item.stableKey}`, `P${item.priority}`, t, {
-                    color: item.priority === 0 ? t.foreground : t.muted,
-                    bg: item.priority === 0 ? t.raised : t.surface,
-                    border: item.priority === 0 ? t.foreground : t.border,
-                    strong: item.priority === 0,
-                  }),
+                  this.pill(
+                    `decision-opts-${item.id}`,
+                    item.options.length === 1 ? "1 option" : `${item.options.length} options`,
+                    t,
+                    { color: t.muted, bg: t.surface, border: t.border },
+                  ),
                 ),
               )
-              .when(Boolean(item.waitAge), (el) =>
+              .when(Boolean(item.recommended), (el) =>
                 el.child(
-                  this.pill(`decision-age-${item.stableKey}`, item.waitAge, t, {
-                    color: t.muted,
-                    bg: t.surface,
+                  this.pill(`decision-rec-${item.id}`, `Rec: ${item.recommended}`, t, {
+                    color: t.foreground,
+                    bg: t.selected,
                     border: t.border,
+                    strong: true,
                   }),
                 ),
               )
               .child(
                 div()
+                  .id(`decision-row-id-${item.id}`)
                   .font_family(DATA_FONT)
                   .text_size(10.5)
                   .text_color(t.dim)
-                  .child(item.taskIds.length > 1 ? `${item.taskIds.length} tasks` : item.taskIds[0]),
+                  .child(item.id),
               ),
           ),
       )
@@ -833,7 +865,7 @@ export default class FmDecisions extends View {
             div()
               .text_size(12.5)
               .text_color(t.muted)
-              .child("Show a layout whose fm-board block sets the home prop so Captain's Call can read pending holds."),
+              .child("Show a layout whose fm-board block sets the home prop, or configure a local home default, so this popup can read state/chat-asks.json."),
           ),
       );
     } else if (!this.loaded && this.loading) {
@@ -843,9 +875,9 @@ export default class FmDecisions extends View {
           .p(18)
           .text_size(13)
           .text_color(t.muted)
-          .child("Loading pending captain holds…"),
+          .child("Loading chat questions…"),
       );
-    } else if (!this.loaded && this.error) {
+    } else if (this.error) {
       body.child(
         v_flex()
           .id("decisions-load-failed")
@@ -855,12 +887,12 @@ export default class FmDecisions extends View {
           .bg(t.surface)
           .border(1)
           .border_color(t.border)
-          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Could not load pending captain holds"))
+          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Could not load chat questions"))
           .child(
             div()
               .text_size(12.5)
               .text_color(t.muted)
-              .child("No backlog snapshot has loaded yet. Resolve the refresh error above and click Refresh."),
+              .child("Resolve the state/chat-asks.json error above and click Refresh."),
           ),
       );
     } else if (!this.items.length) {
@@ -873,12 +905,12 @@ export default class FmDecisions extends View {
           .bg(t.surface)
           .border(1)
           .border_color(t.border)
-          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("No pending captain holds"))
+          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("No question is waiting in chat"))
           .child(
             div()
               .text_size(12.5)
               .text_color(t.muted)
-              .child("There are no actionable Answer-now holds in the backlog right now."),
+              .child("Firstmate is not currently waiting on a chat answer."),
           ),
       );
     } else {
@@ -908,14 +940,14 @@ export default class FmDecisions extends View {
           .font_family(DATA_FONT)
           .text_size(10.5)
           .text_color(t.dim)
-          .child("Numbers navigate only · routes by task id"),
+          .child("Numbers navigate only · routes by ask id"),
       );
 
     return v_flex().id("decisions-list-view").flex_1().min_h(0).child(body).child(footer);
   }
 
   renderDetailView(t) {
-    const idx = this.items.findIndex((x) => x.holdKey === this.selectedKey);
+    const idx = this.items.findIndex((x) => x.askKey === this.selectedKey);
     const item = idx >= 0 ? this.items[idx] : null;
 
     const backBar = h_flex()
@@ -945,7 +977,7 @@ export default class FmDecisions extends View {
           .role("button")
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.goBack(cx))
-          .child("← Decision inbox"),
+          .child("← Chat questions"),
       )
       .child(
         div()
@@ -953,11 +985,11 @@ export default class FmDecisions extends View {
           .font_family(DATA_FONT)
           .text_size(11)
           .text_color(t.dim)
-          .child(item ? `#${idx + 1} of ${this.items.length} · Backspace` : "Changed or no longer pending"),
+          .child(item ? `#${idx + 1} of ${this.items.length} · Backspace` : "Changed or no longer waiting"),
       );
 
-    // If the selected hold left the pending list (answered, deferred, re-held, or vanished),
-    // never silently swap to another hold under the user.
+    // If the selected ask left state/chat-asks.json (answered, updated, or invalid file),
+    // never silently swap to another ask under the user.
     if (!item) {
       const missingBody = v_flex()
         .id("decision-detail-scroll")
@@ -977,30 +1009,29 @@ export default class FmDecisions extends View {
             .bg(t.surface)
             .border(1)
             .border_color(t.border)
-            .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Hold changed or is no longer pending"))
+            .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Question changed or is no longer waiting"))
             .child(
               div()
                 .text_size(12.5)
                 .text_color(t.muted)
-                .child("This decision was replaced or is no longer in Answer now. Return to the inbox to inspect remaining holds."),
+                .child("This question was updated or is no longer waiting in chat. Return to the list to inspect current questions."),
             ),
         );
 
       return v_flex().id("decisions-detail-view").flex_1().min_h(0).child(backBar).child(missingBody);
     }
 
-    const draft = this.ensureDraftInput(item.holdKey, item);
-    const options = item.decision?.options ?? [];
-    const canDraft = !this.drafting && formatAnswerDraft(item.taskIds, {
+    const draft = this.ensureDraftInput(item.askKey, item);
+    const options = item.options ?? [];
+    const canDraft = !this.drafting && formatChatAnswerDraft(item.id, {
       choice: draft.choice,
       options,
       freeText: draft.freeText,
     }).ok;
 
-    const projectLabel = item.projects.length > 1 ? item.projects.join(", ") : (item.project || "Firstmate");
-    const recRaw = String(item.decision?.recommended ?? "").trim();
-    const recMatched = recRaw ? options.find((o) => o.label === recRaw) : null;
-    const recDisplay = recMatched ? `${recMatched.label} · ${recMatched.text}` : recRaw;
+    const recRaw = String(item.recommended ?? "").trim();
+    const recMatched = recRaw ? options.find((o) => o.key === recRaw) : null;
+    const recDisplay = recMatched ? `${recMatched.key} · ${recMatched.label}` : recRaw;
 
     const sheet = v_flex()
       .id("decision-detail-scroll")
@@ -1016,36 +1047,13 @@ export default class FmDecisions extends View {
           .gap(6)
           .items_center()
           .flex_wrap()
-          .child(this.pill("detail-project", projectLabel, t, { color: t.foreground, bg: t.surface, border: t.border }))
-          .when(item.priority !== null, (el) =>
-            el.child(
-              this.pill("detail-priority", `P${item.priority}`, t, {
-                color: item.priority === 0 ? t.foreground : t.muted,
-                bg: item.priority === 0 ? t.raised : t.surface,
-                border: item.priority === 0 ? t.foreground : t.border,
-                strong: item.priority === 0,
-              }),
-            ),
-          )
-          .when(Boolean(item.waitAge), (el) =>
-            el.child(
-              this.pill("detail-age", `Waiting ${item.waitAge}`, t, {
-                color: t.muted,
-                bg: t.surface,
-                border: t.border,
-              }),
-            ),
-          )
-          .when(Boolean(item.topic), (el) =>
-            el.child(this.pill("detail-topic", `topic:${item.topic}`, t, { color: t.muted, bg: t.surface, border: t.border })),
-          )
           .child(
             div()
-              .id("detail-task-ids")
+              .id("detail-ask-id")
               .font_family(DATA_FONT)
               .text_size(11)
               .text_color(t.dim)
-              .child(item.taskIds.join(", ")),
+              .child(item.id),
           ),
       )
       .child(
@@ -1054,37 +1062,29 @@ export default class FmDecisions extends View {
           .text_size(15.5)
           .font_semibold()
           .text_color(t.foreground)
-          .child(item.title),
+          .child(item.question),
       )
-      .child(
-        v_flex()
-          .id("detail-hold-reason")
-          .gap(2)
-          .px(10)
-          .py(8)
-          .rounded(7)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
-          .child(
-            div()
-              .font_family(DATA_FONT)
-              .text_size(10)
-              .font_semibold()
-              .text_color(t.muted)
-              .child("HOLD DETAIL"),
-          )
-          .children(
-            item.holdReasons.map((r, i) =>
-              v_flex()
-                .id(`detail-hold-reason-${i + 1}`)
-                .gap(1)
-                .when(item.holdReasons.length > 1, (el) =>
-                  el.child(div().font_family(DATA_FONT).text_size(10.5).text_color(t.dim).child(r.taskIds.join(", "))),
-                )
-                .child(div().text_size(12.5).text_color(t.foreground).child(r.text)),
-            ),
-          ),
+      .when(Boolean(item.detail), (el) =>
+        el.child(
+          v_flex()
+            .id("detail-ask-detail")
+            .gap(2)
+            .px(10)
+            .py(8)
+            .rounded(7)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .child(
+              div()
+                .font_family(DATA_FONT)
+                .text_size(10)
+                .font_semibold()
+                .text_color(t.muted)
+                .child("DETAIL"),
+            )
+            .child(div().text_size(12.5).text_color(t.foreground).child(item.detail)),
+        ),
       )
       .when(Boolean(recDisplay), (el) =>
         el.child(
@@ -1117,36 +1117,6 @@ export default class FmDecisions extends View {
                 .child(recDisplay),
             ),
         ),
-      )
-      .when(item.members.length > 1, (el) =>
-        el.child(
-          v_flex()
-            .id("detail-covered-tasks")
-            .gap(3)
-            .px(12)
-            .py(8)
-            .rounded(7)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.border)
-            .child(
-              div()
-                .font_family(DATA_FONT)
-                .text_size(10)
-                .font_semibold()
-                .text_color(t.muted)
-                .child(`COVERS ${item.members.length} TASKS`),
-            )
-            .children(
-              item.members.map((m) =>
-                h_flex()
-                  .gap(8)
-                  .text_size(11.5)
-                  .child(div().flex_none().font_family(DATA_FONT).text_color(t.dim).child(m.id))
-                  .child(div().flex_1().min_w(0).text_color(t.muted).child(m.title)),
-              ),
-            ),
-        ),
       );
 
     const formSection = v_flex()
@@ -1167,9 +1137,9 @@ export default class FmDecisions extends View {
           .gap(6)
           .children(
             options.map((opt) => {
-              const selected = draft.choice === opt.label;
+              const selected = draft.choice === opt.key;
               return h_flex()
-                .id(`decision-opt-${opt.label}`)
+                .id(`decision-opt-${opt.key}`)
                 .gap(10)
                 .px(10)
                 .py(7)
@@ -1181,7 +1151,7 @@ export default class FmDecisions extends View {
                 .cursor_pointer()
                 .role("radio_button")
                 .hover((s) => (selected ? s : s.bg(t.hover)))
-                .on_click((_e, cx) => this.selectChoice(item.holdKey, opt.label, cx))
+                .on_click((_e, cx) => this.selectChoice(item.askKey, opt.key, cx))
                 .child(
                   div()
                     .flex_none()
@@ -1204,7 +1174,7 @@ export default class FmDecisions extends View {
                     .text_size(11.5)
                     .font_semibold()
                     .text_color(selected ? t.accent : t.muted)
-                    .child(opt.label),
+                    .child(opt.key),
                 )
                 .child(
                   div()
@@ -1212,7 +1182,7 @@ export default class FmDecisions extends View {
                     .min_w(0)
                     .text_size(12.5)
                     .text_color(t.foreground)
-                    .child(opt.text),
+                    .child(opt.label),
                 );
             }),
           ),
@@ -1239,7 +1209,7 @@ export default class FmDecisions extends View {
               .cursor_pointer()
               .role("radio_button")
               .hover((s) => (freeSelected ? s : s.bg(t.hover)))
-              .on_click((_e, cx) => this.selectChoice(item.holdKey, "free", cx))
+              .on_click((_e, cx) => this.selectChoice(item.askKey, "free", cx))
               .child(
                 div()
                   .flex_none()
@@ -1298,7 +1268,7 @@ export default class FmDecisions extends View {
           .font_family(DATA_FONT)
           .text_size(10.5)
           .text_color(t.dim)
-          .child(`Drafts unsent [Board answer] for ${item.taskIds.join(", ")} · never presses Enter or merges`),
+          .child(`Drafts unsent [Chat answer] for ${item.id} · never presses Enter or merges`),
       )
       .child(
         this.button("decision-draft-submit", this.drafting ? "Drafting…" : "Draft reply", t, (cx) => this.draftReply(item, cx), {
@@ -1334,7 +1304,7 @@ export default class FmDecisions extends View {
       .when(Boolean(this.error), (el) =>
         el.child(this.renderErrorBanner(
           "decisions-error-banner",
-          `Refresh failed: ${this.error}. Showing last known holds; current hold status is unconfirmed.`,
+          `Could not load chat questions: ${this.error}`,
           t,
         )),
       )

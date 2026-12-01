@@ -1,87 +1,37 @@
-// Behavioral tests for the independent fm-decisions popup mod (state, routing, and UI command sequences).
-// These tests model Herdr focus and commands with fictional fixtures; native paste delivery and
-// post-close focus in Herdr are outside what Node unit tests can prove.
+// Behavioral tests for the independent fm-decisions chat-questions popup mod.
+// These tests model Herdr focus and commands with fictional state/chat-asks.json fixtures;
+// native paste delivery and post-close focus in Herdr are outside what Node unit tests can prove.
 // Run with: node --test tests/decisions-popup.test.mjs
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import vm from "node:vm";
 import {
-  formatAnswerDraft,
+  formatChatAnswerDraft,
   handlePopupKey,
-  parseDecision,
-  pendingDecisionsFromSnapshot,
+  parseChatAsks,
   resolveHomeFromLayout,
-  waitAge,
 } from "../mods/fm-decisions/state.js";
 
 const repoRoot = new URL("..", import.meta.url);
-const NOW_MS = Date.parse("2026-11-11T05:00:00Z");
 
-function makeRecord(overrides = {}) {
+function makeAsk(overrides = {}) {
   return {
-    id: "maple-cost-edit",
-    title: "Where should supplier cost edits open?",
-    repo: "maple-workshop",
-    kind: "ship",
-    state: "queued",
-    structured: true,
-    order: 1,
-    priority: null,
-    checked: false,
-    since: "2026-11-10",
-    done: null,
-    current_role: "queued",
-    requires_child_metadata: false,
-    hold_reason: "Choose where supplier cost edits open | A: Inline cell editor | B: Side-panel form | Recommended: A",
-    hold_kind: "captain",
-    hold_until: null,
-    hold_set: "2026-11-11T02:00:00Z",
-    hold_age_days: 0,
-    hold_bucket: "live",
-    captain_actionable: true,
-    blocked_by: null,
-    blocked_by_ids: [],
-    unresolved_blocker_ids: [],
-    blocked_reason: null,
-    body_lines: ["Captain hold set: 2026-11-11T02:00:00Z"],
-    body_excerpt: "Captain hold set: 2026-11-11T02:00:00Z",
-    links: [],
-    local_note: null,
-    pr_url: null,
-    report_path: null,
-    reported: null,
-    merged: null,
-    completion: { date: null, verb: null },
-    raw: "",
+    id: "ask-cost-edit",
+    question: "Where should supplier cost edits open?",
+    detail: "Inline editing is faster for single cells; a side panel has room for validation notes.",
+    options: [
+      { key: "A", label: "Inline cell editor" },
+      { key: "B", label: "Side-panel form" },
+    ],
+    recommended: "A",
     ...overrides,
   };
 }
 
-function makeSnapshot(records, tasks = []) {
-  return {
-    schema: "fm-fleet-snapshot.v1",
-    generated: "2026-11-11T05:00:00Z",
-    fm_home: "/fictional/firstmate",
-    backlog: { path: "/fictional/firstmate/data/backlog.md", present: true, records },
-    tasks,
-  };
+function makeChatAsksJson(asks, { schema = "fm-chat-asks.v1", updated = "2026-12-01T03:00:00Z" } = {}) {
+  return JSON.stringify({ schema, updated, asks });
 }
-
-// The block fm-captain-hold.sh prepends, as fm-fleet-snapshot.sh projects it (no blank lines).
-function resolution(mode, decision, { digest = "fictional-digest", selected = null } = {}) {
-  const label = mode === "reconciled" ? "Reconciliation evidence:" : "Captain decision:";
-  return [
-    "Resolution recorded by fm-captain-hold.",
-    `Decision digest: ${digest}`,
-    `Resolution mode: ${mode}`,
-    label,
-    ...decision,
-    ...(selected === null ? [] : [`Selected answer: ${selected}`]),
-  ];
-}
-
-const doneFields = { state: "done", hold_reason: null, hold_set: null, hold_bucket: null, captain_actionable: false };
 
 test("resolveHomeFromLayout locates fm-board home prop without requiring a separate layout block", () => {
   const layout = {
@@ -103,129 +53,77 @@ test("resolveHomeFromLayout locates fm-board home prop without requiring a separ
   assert.equal(resolveHomeFromLayout(null), "");
 });
 
-test("pendingDecisionsFromSnapshot includes only live actionable captain holds, ordered longest-waiting first, without inventing urgency", () => {
-  const snapshot = makeSnapshot([
-    makeRecord({
-      id: "later-hold",
-      title: "Newer live hold",
-      repo: "orchard-atlas",
-      priority: "0",
-      hold_set: "2026-11-11T04:30:00Z",
-      hold_reason: "Pick schema mode | A: Warn | B: Reject | Recommended: A",
-    }),
-    makeRecord({
-      id: "older-hold",
-      title: "Older live hold",
-      repo: "maple-workshop",
-      priority: null,
-      hold_set: "2026-11-11T01:00:00Z",
-      hold_reason: "Plain hold reason without pipe options",
-    }),
-    makeRecord({
-      id: "deferred-hold",
-      title: "Deferred hold",
-      hold_bucket: "dated",
-      hold_until: "2026-11-20",
-      captain_actionable: false,
-    }),
-    makeRecord({
-      id: "blocked-hold",
-      title: "Blocked hold",
-      hold_bucket: "blocked",
-      captain_actionable: false,
-    }),
-    makeRecord({
-      id: "future-hold",
-      title: "Future hold",
-      hold_kind: "future",
-      hold_bucket: null,
-      captain_actionable: false,
-    }),
-    makeRecord({
-      id: "external-hold",
-      title: "External hold",
-      hold_kind: "external",
-      hold_bucket: null,
-      captain_actionable: false,
-    }),
-    makeRecord({
-      id: "done-hold",
-      title: "Already done hold",
-      state: "done",
-      hold_bucket: null,
-      captain_actionable: false,
-    }),
+test("parseChatAsks preserves exact file order, supports optional fields, handles missing/empty files, and rejects invalid data", () => {
+  // Missing or blank file is an empty waiting list, not an error.
+  assert.deepEqual(parseChatAsks(null), { ok: true, asks: [], updated: "" });
+  assert.deepEqual(parseChatAsks(""), { ok: true, asks: [], updated: "" });
+  assert.deepEqual(parseChatAsks("   \n\t "), { ok: true, asks: [], updated: "" });
+  assert.deepEqual(parseChatAsks(makeChatAsksJson([])), { ok: true, asks: [], updated: "2026-12-01T03:00:00Z" });
+
+  // Preserves exact file order (never sorts by id or question) and handles optional fields cleanly.
+  const parsed = parseChatAsks(makeChatAsksJson([
+    makeAsk({ id: "z-second-alpha", question: "First in file", detail: null, options: [], recommended: null }),
+    makeAsk({ id: "a-first-alpha", question: "Second in file" }),
+  ]));
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.asks.map((a) => a.id), ["z-second-alpha", "a-first-alpha"]);
+  assert.equal(parsed.asks[0].detail, "");
+  assert.deepEqual(parsed.asks[0].options, []);
+  assert.equal(parsed.asks[0].recommended, "");
+  assert.equal(parsed.asks[1].recommended, "A");
+  assert.deepEqual(parsed.asks[1].options, [
+    { key: "A", label: "Inline cell editor" },
+    { key: "B", label: "Side-panel form" },
   ]);
 
-  const items = pendingDecisionsFromSnapshot(snapshot, NOW_MS);
-  assert.equal(items.length, 2);
-  assert.deepEqual(items.map((x) => x.taskIds), [["older-hold"], ["later-hold"]]);
+  // Changing question, detail, or options yields a new askKey for pre-paste revalidation.
+  const baseKey = parseChatAsks(makeChatAsksJson([makeAsk()])).asks[0].askKey;
+  const rewordedKey = parseChatAsks(makeChatAsksJson([makeAsk({ question: "Different question?" })])).asks[0].askKey;
+  const changedOptKey = parseChatAsks(makeChatAsksJson([makeAsk({ options: [{ key: "A", label: "Modal" }] })])).asks[0].askKey;
+  assert.notEqual(baseKey, rewordedKey);
+  assert.notEqual(baseKey, changedOptKey);
 
-  // Older hold has no priority and no structured options; nothing invented.
-  assert.equal(items[0].project, "maple-workshop");
-  assert.equal(items[0].priority, null);
-  assert.equal(items[0].waitAge, "4h 0m");
-  assert.equal(items[0].holdReason, "Plain hold reason without pipe options");
-  assert.equal(items[0].decision, null);
-
-  // Newer hold preserves P0 priority and parsed options.
-  assert.equal(items[1].project, "orchard-atlas");
-  assert.equal(items[1].priority, 0);
-  assert.equal(items[1].waitAge, "30m");
-  assert.equal(items[1].decision?.question, "Pick schema mode");
-  assert.deepEqual(items[1].decision?.options, [
-    { label: "A", text: "Warn" },
-    { label: "B", text: "Reject" },
-  ]);
-  assert.equal(items[1].decision?.recommended, "A");
+  // Bad JSON, wrong schema, malformed structure, or duplicate ids return ok: false.
+  for (const bad of [
+    "{not valid json",
+    "[]",
+    JSON.stringify({ schema: "fm-chat-asks.v2", asks: [] }),
+    JSON.stringify({ asks: [] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: "nope" }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", updated: 123, asks: [] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [null] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "", question: "Missing id" }] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "bad\nid", question: "Control char id" }] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "dup", question: "Q1" }, { id: "dup", question: "Q2" }] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "q1", question: "" }] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "q1", question: "Q", detail: 42 }] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "q1", question: "Q", recommended: 1 }] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "q1", question: "Q", options: "bad" }] }),
+    JSON.stringify({ schema: "fm-chat-asks.v1", asks: [{ id: "q1", question: "Q", options: [{ key: "A", label: "" }] }] }),
+    JSON.stringify({
+      schema: "fm-chat-asks.v1",
+      asks: [{ id: "q1", question: "Q", options: [{ key: "A", label: "One" }, { key: "A", label: "Two" }] }],
+    }),
+  ]) {
+    assert.equal(parseChatAsks(bad).ok, false, `expected failure for ${bad}`);
+  }
 });
 
-test("pendingDecisionsFromSnapshot groups shared explicit topics under one stable identity while preserving all task IDs", () => {
-  const snapshot = makeSnapshot([
-    makeRecord({
-      id: "task-alpha",
-      title: "Alpha step",
-      repo: "maple-workshop",
-      priority: "2",
-      hold_set: "2026-11-11T03:00:00Z",
-      hold_reason: "[topic=rollout-mode] Choose rollout strategy | A: Canary | B: All at once | Recommended: A",
-    }),
-    makeRecord({
-      id: "task-beta",
-      title: "Beta step",
-      repo: "maple-workshop",
-      priority: "1",
-      hold_set: "2026-11-11T02:00:00Z",
-      hold_reason: "[topic=rollout-mode] Choose rollout strategy",
-    }),
-  ]);
-
-  const items = pendingDecisionsFromSnapshot(snapshot, NOW_MS);
-  assert.equal(items.length, 1);
-  assert.equal(items[0].stableKey, "topic:rollout-mode");
-  assert.deepEqual(items[0].taskIds, ["task-alpha", "task-beta"]);
-  assert.equal(items[0].priority, 1);
-  assert.equal(items[0].waitAge, "3h 0m");
-  assert.equal(items[0].decision?.options.length, 2);
-});
-
-test("formatAnswerDraft routes by stable task IDs, sanitizes multiline input to one line, and blocks blanks", () => {
+test("formatChatAnswerDraft formats [Chat answer] presets with key + label, free text without inventing a key, single-line, and blocks blanks", () => {
   const options = [
-    { label: "A", text: "Inline cell editor" },
-    { label: "B", text: "Side-panel form" },
+    { key: "A", label: "Inline cell editor" },
+    { key: "B", label: "Side-panel form" },
   ];
 
-  const empty = formatAnswerDraft(["maple-cost-edit"], { choice: "", options, freeText: "" });
-  assert.equal(empty.ok, false);
+  assert.equal(formatChatAnswerDraft("ask-cost-edit", { choice: "", options, freeText: "" }).ok, false);
+  assert.equal(formatChatAnswerDraft("ask-cost-edit", { choice: "free", options, freeText: "  \n\t  " }).ok, false);
+  assert.equal(formatChatAnswerDraft("", { choice: "A", options, freeText: "" }).ok, false);
 
-  const blankFree = formatAnswerDraft(["maple-cost-edit"], { choice: "free", options, freeText: "  \n\t  " });
-  assert.equal(blankFree.ok, false);
-
-  const preset = formatAnswerDraft(["maple-cost-edit"], { choice: "B", options, freeText: "" });
+  const preset = formatChatAnswerDraft("ask-cost-edit", { choice: "B", options, freeText: "" });
   assert.equal(preset.ok, true);
-  assert.equal(preset.terminalLine, "[Board answer] maple-cost-edit: B (Side-panel form) ");
+  assert.equal(preset.terminalLine, "[Chat answer] ask-cost-edit: B Side-panel form ");
 
-  const multiline = formatAnswerDraft(["task-alpha", "task-beta"], {
+  const multiline = formatChatAnswerDraft("ask-rollout", {
     choice: "free",
     options,
     freeText: "Use option 2 for the pilot\nReview metrics after 3 days",
@@ -233,7 +131,7 @@ test("formatAnswerDraft routes by stable task IDs, sanitizes multiline input to 
   assert.equal(multiline.ok, true);
   assert.equal(
     multiline.terminalLine,
-    "[Board answer] task-alpha, task-beta: Use option 2 for the pilot Review metrics after 3 days ",
+    "[Chat answer] ask-rollout: Use option 2 for the pilot Review metrics after 3 days ",
   );
   assert.equal(multiline.terminalLine.includes("\n"), false);
   assert.equal(multiline.terminalLine.includes("\r"), false);
@@ -241,105 +139,43 @@ test("formatAnswerDraft routes by stable task IDs, sanitizes multiline input to 
 
 test("handlePopupKey navigates by number outside the editor and passes digits through inside the editor", () => {
   const items = [
-    { holdKey: "task:first", taskIds: ["first"] },
-    { holdKey: "task:second", taskIds: ["second"] },
+    { askKey: "ask-key-1", id: "first" },
+    { askKey: "ask-key-2", id: "second" },
   ];
 
-  // Number key in list opens row 2 by holdKey.
-  const open2 = handlePopupKey({ view: "list", cursorKey: "task:first", selectedKey: null }, { key: "2", modifiers: {} }, items, { editorFocused: false });
-  assert.deepEqual(open2, { action: "open-detail", key: "task:second" });
-
-  // Inside editor, digits and letters must pass straight through to the Textarea.
-  const inEditor = handlePopupKey({ view: "detail", cursorKey: "task:second", selectedKey: "task:second" }, { key: "1", modifiers: {} }, items, { editorFocused: true });
-  assert.deepEqual(inEditor, { action: "pass" });
-
-  // Escape always closes the overlay.
-  const escInEditor = handlePopupKey({ view: "detail", cursorKey: "task:second", selectedKey: "task:second" }, { key: "escape", modifiers: {} }, items, { editorFocused: true });
-  assert.deepEqual(escInEditor, { action: "close" });
-
-  // Backspace outside editor on detail returns to list.
-  const back = handlePopupKey({ view: "detail", cursorKey: "task:second", selectedKey: "task:second" }, { key: "backspace", modifiers: {} }, items, { editorFocused: false });
-  assert.deepEqual(back, { action: "back" });
-
-  // Modified number keys (e.g. Cmd+1) are not captured.
-  const cmd1 = handlePopupKey({ view: "list", cursorKey: "task:first", selectedKey: null }, { key: "1", modifiers: { platform: true } }, items, { editorFocused: false });
-  assert.deepEqual(cmd1, { action: "pass" });
+  assert.deepEqual(
+    handlePopupKey({ view: "list", cursorKey: "ask-key-1", selectedKey: null }, { key: "2", modifiers: {} }, items, { editorFocused: false }),
+    { action: "open-detail", key: "ask-key-2" },
+  );
+  assert.deepEqual(
+    handlePopupKey({ view: "detail", cursorKey: "ask-key-2", selectedKey: "ask-key-2" }, { key: "1", modifiers: {} }, items, { editorFocused: true }),
+    { action: "pass" },
+  );
+  assert.deepEqual(
+    handlePopupKey({ view: "detail", cursorKey: "ask-key-2", selectedKey: "ask-key-2" }, { key: "escape", modifiers: {} }, items, { editorFocused: true }),
+    { action: "close" },
+  );
+  assert.deepEqual(
+    handlePopupKey({ view: "detail", cursorKey: "ask-key-2", selectedKey: "ask-key-2" }, { key: "backspace", modifiers: {} }, items, { editorFocused: false }),
+    { action: "back" },
+  );
+  assert.deepEqual(
+    handlePopupKey({ view: "detail", cursorKey: "ask-key-2", selectedKey: "ask-key-2" }, { key: "left", modifiers: {} }, items, { editorFocused: false }),
+    { action: "back" },
+  );
+  assert.deepEqual(
+    handlePopupKey({ view: "list", cursorKey: "ask-key-1", selectedKey: null }, { key: "1", modifiers: { platform: true } }, items, { editorFocused: false }),
+    { action: "pass" },
+  );
 });
 
-test("a re-held task, changed question, or changed topic membership gets a new hold identity", () => {
-  const block = resolution("answered", ["A (Inline cell editor)"]);
-  const first = makeRecord();
-  const reheld = makeRecord({ hold_set: "2026-11-11T04:00:00Z", body_lines: ["Captain hold set: 2026-11-11T04:00:00Z", ...block] });
-  const reworded = makeRecord({ hold_reason: "Is the inline editor final? | A: Inline cell editor | B: No" });
-  const unstamped = makeRecord({ hold_set: null, body_lines: [] });
-  const unstampedReheld = makeRecord({ hold_set: null, body_lines: block });
-  const keyOf = (...records) => pendingDecisionsFromSnapshot(makeSnapshot(records), NOW_MS)[0].holdKey;
-
-  assert.notEqual(keyOf(first), keyOf(reheld));
-  assert.notEqual(keyOf(first), keyOf(reworded));
-  assert.notEqual(keyOf(unstamped), keyOf(unstampedReheld));
-
-  const topic = (id) => makeRecord({ id, hold_reason: "[topic=rollout] Choose | A: Canary | B: All" });
-  const [a, b, c] = ["task-a", "task-b", "task-c"].map(topic);
-  assert.notEqual(keyOf(a, b), keyOf(a, b, c));
-  assert.notEqual(keyOf(a, b), keyOf(b));
-  assert.equal(keyOf(a, b), keyOf(b, a), "backlog order is not identity");
-});
-
-// The Board's own functions, run from its source, as the oracle for the rules the popup copies.
+// The Board's own paste method, run from its source, as the oracle for the clipboard-paste commands the popup mirrors.
 async function loadBoard(scope = {}) {
   const source = (await readFile(new URL("mods/fm-board/main.js", repoRoot), "utf8"))
     .replace(/^import .*;$/gm, "")
     .replace("export default class FmBoard", "class FmBoard");
-  return vm.runInNewContext(`${source}\n({ cardsFrom, parseDecision, waitAge, FmBoard })`, { View: class {}, ...scope });
+  return vm.runInNewContext(`${source}\n({ FmBoard })`, { View: class {}, ...scope });
 }
-
-test("the popup lists exactly the holds the Board shows under Answer now", async () => {
-  const { cardsFrom } = await loadBoard();
-  const records = [];
-  const tasks = [];
-  const states = [undefined, "unknown", "working", "blocked", "paused", "parked", "done", "failed", "idle"];
-  const hints = [{}, { pending_decision: true }, { blocked_event: true }, { last_event_text: "resolved: x" }, { last_event_text: "done: x" }];
-  const holds = [
-    {},
-    { state: "in_flight" },
-    { state: "done" },
-    { hold_reason: null },
-    { hold_kind: "future" },
-    { hold_kind: "external" },
-    { hold_bucket: "dated" },
-    { hold_bucket: "aged" },
-    { hold_bucket: "blocked" },
-  ];
-  for (const state of states) {
-    for (const hint of hints) {
-      for (const hold of holds) {
-        const id = `task-${records.length}`;
-        records.push(makeRecord({ id, ...hold }));
-        if (state) tasks.push({ id, current_state: { state }, hints: hint });
-      }
-    }
-  }
-  const snapshot = makeSnapshot(records, tasks);
-  const board = cardsFrom(snapshot).filter((c) => c.column === "held" && c.holdGroup === "now").map((c) => c.id);
-  assert.ok(board.length > 0 && board.length < records.length);
-  assert.deepEqual(pendingDecisionsFromSnapshot(snapshot, NOW_MS).flatMap((x) => x.taskIds), [...board]);
-});
-
-test("the popup parses hold text and wait ages exactly as the Board does", async () => {
-  const board = await loadBoard();
-  for (const text of [
-    null, "", "plain prose", "q | ctx line | A: x", "q | A： 옵션 | 권장： A", "[topic=t-1] shared",
-    " [topic=t-1]  q | A: x | B: y | Recommended: B because", "q | a: lower",
-  ]) {
-    const expected = board.parseDecision(text);
-    assert.deepEqual(parseDecision(text), expected && JSON.parse(JSON.stringify(expected)));
-  }
-  for (const stamp of [null, "", "soon", "2026-11-11", "2026-11-08", "2026-11-11T04:30:00Z", "2026-11-09T01:00:00Z"]) {
-    assert.equal(waitAge(stamp, NOW_MS), board.waitAge(stamp, NOW_MS));
-  }
-});
-
 
 function makeElement() {
   const node = { id: null, click: null, keyDown: null, kids: [], calls: [] };
@@ -379,9 +215,19 @@ function collectDrawn(tree) {
   return out;
 }
 
+function makeMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
+    setItem: (k, v) => { map.set(String(k), String(v)); },
+    removeItem: (k) => { map.delete(String(k)); },
+    clear: () => { map.clear(); },
+  };
+}
+
 async function mountDecisions({
-  snapshot = null,
-  snapshots = null,
+  file = null,
+  files = null,
   layoutObj = null,
   home = "/fictional/firstmate",
   overlayId = "overlay-decisions-1",
@@ -389,24 +235,28 @@ async function mountDecisions({
   terminalId = "t-firstmate",
   clipboardTypes = "«class utf8», 18, string, 18",
   execHandler = null,
-  stealKeyboard = false,
+  readHandler = null,
+  // Models whether agent.focus moves keyboard focus onto the focused terminal while the dialog is still open.
+  agentFocusMovesKeyboard = true,
+  storage = makeMemoryStorage(),
+  sharedState = new Map(),
 } = {}) {
   const stateMod = await import("../mods/fm-decisions/state.js");
   const source = (await readFile(new URL("mods/fm-decisions/main.js", repoRoot), "utf8"))
     .replace(/^import[\s\S]*?;\n/gm, "")
     .replace("export default class FmDecisions", "class FmDecisions");
 
-  let snapshotQueue = snapshots ? [...snapshots] : [snapshot];
+  let fileQueue = files ? [...files] : [file];
   let clipboardCount = 10;
   let clipboardContent = "original clipboard";
   const pastedLines = [];
   const commands = [];
   const closedOverlays = [];
   const execCalls = [];
+  const readCalls = [];
   const watches = [];
   // A local model of Herdr's focus/command flow for unit testing — not verification of native
-  // Herdr paste delivery or post-close focus. One surface holds the modeled keyboard ("popup",
-  // "editor", "dialog" after a bare blur, or a terminal address).
+  // Herdr paste delivery or post-close focus.
   let keyboard = null;
   let paneTerminal = "t-other";
   const terminalKeys = [];
@@ -418,7 +268,7 @@ async function mountDecisions({
   };
   let textareaReleased = false;
   let textareaVal = "";
-  let textareaListeners = {};
+  const textareaListeners = {};
 
   const cx = {
     notify() {},
@@ -437,12 +287,11 @@ async function mountDecisions({
       },
     },
     focus_handle() {
-      const h = {
+      return {
         focus() { setKeyboard("popup"); },
         is_focused: () => keyboard === "popup",
         release: () => true,
       };
-      return h;
     },
   };
 
@@ -458,6 +307,17 @@ async function mountDecisions({
     release() { textareaReleased = true; return true; },
   };
 
+  const defaultReadTextFile = async (path) => {
+    readCalls.push(path);
+    if (readHandler) {
+      const custom = await readHandler(path);
+      if (custom !== undefined) return custom;
+    }
+    const next = fileQueue.length > 1 ? fileQueue.shift() : fileQueue[0];
+    if (next instanceof Error) throw next;
+    return next;
+  };
+
   const defaultExec = async (cmd, args = []) => {
     execCalls.push({ cmd, args });
     if (execHandler) {
@@ -465,11 +325,6 @@ async function mountDecisions({
       if (custom !== undefined) return custom;
     }
     const joined = args.join(" ");
-    if (cmd === "/usr/bin/env" && joined.includes("fm-fleet-snapshot.sh")) {
-      const nextSnap = snapshotQueue.length > 1 ? snapshotQueue.shift() : snapshotQueue[0];
-      if (nextSnap instanceof Error) return { code: 1, stdout: "", stderr: nextSnap.message };
-      return { code: 0, stdout: JSON.stringify(nextSnap), stderr: "" };
-    }
     if (cmd === "/usr/bin/env" && joined.includes("fm-inbox.sh") && args.includes("ready")) {
       if (!terminalId) return { code: 0, stdout: JSON.stringify({ lock: { state: "free" } }), stderr: "" };
       return { code: 0, stdout: JSON.stringify({ lock: { state: "held", live_harness: true, pid: 4242 } }), stderr: "" };
@@ -492,11 +347,7 @@ async function mountDecisions({
       return { code: 0, stdout: `${clipboardCount}\n`, stderr: "" };
     }
     if (cmd === "/usr/bin/env" && joined.includes("clipboard info")) {
-      return {
-        code: 0,
-        stdout: clipboardTypes,
-        stderr: "",
-      };
+      return { code: 0, stdout: clipboardTypes, stderr: "" };
     }
     if (cmd === "/usr/bin/env" && joined.includes("mktemp -t fm-decisions-clipboard")) {
       return { code: 0, stdout: "/tmp/fake-clip-file", stderr: "" };
@@ -525,13 +376,7 @@ async function mountDecisions({
     v_flex: makeElement,
     h_flex: makeElement,
     ScrollHandle: { new: () => { const calls = []; return { calls, scroll_to_item: (i) => { calls.push(i); } }; } },
-    TextareaState: {
-      new: () => {
-        textareaVal = "";
-        textareaListeners = {};
-        return textareaState;
-      },
-    },
+    TextareaState: { new: () => textareaState },
     Textarea: { new: makeElement },
     props: () => ({ home, overlay: overlayId }),
     checking: () => checkMode,
@@ -539,17 +384,20 @@ async function mountDecisions({
     theme: () => theme,
     settings: () => ({ font_size: 14 }),
     focused: () => ({ terminal: paneTerminal }),
+    shared: (k) => sharedState.get(k),
+    setShared: (k, v) => { sharedState.set(k, v); return null; },
+    localStorage: storage,
+    sessionStorage: storage,
     run: (name, args) => {
       commands.push({ name, args });
       if (name === "agent.focus") {
         setImmediate(() => {
           paneTerminal = args.terminal;
-          if (view.closed || stealKeyboard) setKeyboard(args.terminal);
+          if (view.closed || agentFocusMovesKeyboard) setKeyboard(args.terminal);
         });
       }
-      // Models pasting into the focused terminal pane.
       if (name === "terminal.paste") {
-        assert.equal(["popup", "editor", "dialog"].includes(keyboard) ? paneTerminal : keyboard, terminalId);
+        assert.equal(paneTerminal, terminalId);
         pastedLines.push(clipboardContent);
       }
     },
@@ -560,9 +408,12 @@ async function mountDecisions({
       view.close();
     },
     exec: defaultExec,
-    watchFolder: () => {
+    readTextFile: defaultReadTextFile,
+    watchFolder: (dir) => {
       let resolveWatch;
       const p = new Promise((r) => { resolveWatch = r; });
+      p.dir = dir;
+      p.trigger = (paths) => resolveWatch(paths);
       p.cancel = () => { p.cancelled = true; resolveWatch([]); };
       watches.push(p);
       return p;
@@ -584,7 +435,7 @@ async function mountDecisions({
   };
 
   const FmDecisions = vm.runInNewContext(`${source}\nFmDecisions;`, scope);
-  let view = new FmDecisions();
+  const view = new FmDecisions();
   view.init({}, cx);
   const flush = async () => {
     for (let i = 0; i < 12; i++) {
@@ -594,18 +445,11 @@ async function mountDecisions({
   await flush();
 
   return {
-    get view() { return view; },
+    view,
     cx,
     flush,
-    // A new popup over the same loaded mod module, so anything the mod keeps between opens carries over.
-    reopen: async () => {
-      view = new FmDecisions();
-      view.init({}, cx);
-      await flush();
-    },
     render: () => collectDrawn(view.render()),
     clipboard: () => clipboardContent,
-    // Routes keys in the model to whichever surface holds the modeled keyboard.
     keyDown: (key, modifiers = {}) => {
       if (keyboard === "dialog") return;
       if (!["popup", "editor"].includes(keyboard)) { terminalKeys.push(key); return; }
@@ -614,6 +458,7 @@ async function mountDecisions({
     press(key, modifiers = {}) { this.keyDown(key, modifiers); },
     terminalKeys,
     keyboard: () => keyboard,
+    setPaneTerminal: (t) => { paneTerminal = t; },
     clickTerminal: () => setKeyboard(paneTerminal),
     byId: (id) => collectDrawn(view.render()).find((x) => x.id === id),
     textareaState,
@@ -621,9 +466,10 @@ async function mountDecisions({
     commands,
     closedOverlays,
     execCalls,
+    readCalls,
     watches,
     isTextareaReleased: () => textareaReleased,
-    setNextSnapshots: (arr) => { snapshotQueue = [...arr]; },
+    setNextFiles: (arr) => { fileQueue = [...arr]; },
     typeFreeText: (text) => {
       textareaState.focus();
       textareaState.set_value(text);
@@ -641,42 +487,113 @@ test("fm-decisions mod.json declares native overlay dialog and command palette e
   assert.ok(entry, "palette entry for mod.open fm-decisions must exist");
 });
 
-test("FmDecisions skips side effects in checking() mode and cleans up watchers and textarea on close()", async () => {
-  const checked = await mountDecisions({ checkMode: true, snapshot: makeSnapshot([]) });
+test("FmDecisions skips side effects in checking() mode and cleans up state watcher and textarea on close()", async () => {
+  const checked = await mountDecisions({ checkMode: true, file: makeChatAsksJson([]) });
+  assert.equal(checked.readCalls.length, 0);
   assert.equal(checked.execCalls.length, 0);
   assert.equal(checked.watches.length, 0);
   assert.ok(checked.byId("fm-decisions-root"));
 
-  const live = await mountDecisions({ snapshot: makeSnapshot([makeRecord()]) });
-  assert.equal(live.watches.length, 2);
+  const live = await mountDecisions({ file: makeChatAsksJson([makeAsk()]) });
+  assert.equal(live.watches.length, 1);
+  assert.equal(live.watches[0].dir, "/fictional/firstmate/state");
   live.view.close();
-  assert.equal(live.watches.every((w) => w.cancelled), true);
+  assert.equal(live.watches[0].cancelled, true);
   assert.equal(live.isTextareaReleased(), true);
 });
 
-test("FmDecisions List-first flow: opens numbered list, navigates by number, goes back, and closes via Esc or ×", async () => {
-  const snap = makeSnapshot([
-    makeRecord({ id: "hold-one", title: "First decision", repo: "maple-workshop", priority: "1", hold_set: "2026-11-11T01:00:00Z" }),
-    makeRecord({ id: "hold-two", title: "Second decision", repo: "orchard-atlas", priority: null, hold_set: "2026-11-11T02:00:00Z" }),
-  ]);
-  const app = await mountDecisions({ snapshot: snap });
+test("FmDecisions shows 'No question is waiting in chat' for missing or empty chat-asks.json", async () => {
+  for (const file of [null, "", "   \n", makeChatAsksJson([])]) {
+    const app = await mountDecisions({ file });
+    assert.equal(app.byId("decisions-error-banner"), undefined);
+    assert.match(app.byId("decisions-empty")?.text ?? "", /No question is waiting in chat/);
+  }
+});
 
-  // Opens List-first.
+test("FmDecisions clears stale rows and surfaces an error on bad JSON or unknown schema, then recovers when fixed", async () => {
+  const valid = makeChatAsksJson([
+    makeAsk({ id: "ask-1", question: "First question" }),
+    makeAsk({ id: "ask-2", question: "Second question" }),
+  ]);
+
+  // Initial load failure shows error and no empty-list claim.
+  const initialBad = await mountDecisions({ file: "{bad json" });
+  assert.ok(initialBad.byId("decisions-error-banner"));
+  assert.ok(initialBad.byId("decisions-load-failed"));
+  assert.equal(initialBad.byId("decisions-empty"), undefined);
+
+  // Subsequent bad JSON or unknown schema clears prior rows completely (no stale rows!).
+  for (const bad of ["{corrupted", JSON.stringify({ schema: "fm-chat-asks.v99", asks: [] })]) {
+    const app = await mountDecisions({ files: [valid, bad, valid] });
+    assert.ok(app.byId("decision-row-ask-1"));
+    assert.ok(app.byId("decision-row-ask-2"));
+
+    app.byId("decisions-refresh").click({}, app.cx);
+    await app.flush();
+    assert.ok(app.byId("decisions-error-banner"));
+    assert.ok(app.byId("decisions-load-failed"));
+    assert.equal(app.byId("decision-row-ask-1"), undefined, "stale rows must be cleared on invalid file");
+    assert.equal(app.byId("decision-row-ask-2"), undefined, "stale rows must be cleared on invalid file");
+
+    // Recovers cleanly on next valid read.
+    app.byId("decisions-refresh").click({}, app.cx);
+    await app.flush();
+    assert.equal(app.byId("decisions-error-banner"), undefined);
+    assert.ok(app.byId("decision-row-ask-1"));
+    assert.ok(app.byId("decision-row-ask-2"));
+  }
+});
+
+test("FmDecisions watches state/ for chat-asks.json updates while ignoring unrelated state files", async () => {
+  const first = makeChatAsksJson([makeAsk({ id: "ask-1", question: "Initial ask" })]);
+  const second = makeChatAsksJson([makeAsk({ id: "ask-2", question: "Updated ask" })]);
+  const app = await mountDecisions({ files: [first, second] });
+  assert.equal(app.readCalls.length, 1);
+  assert.ok(app.byId("decision-row-ask-1"));
+
+  // Unrelated file in state/ does not trigger a reload.
+  app.watches[0].trigger(["/fictional/firstmate/state/other.status"]);
+  await app.flush();
+  assert.equal(app.readCalls.length, 1);
+  assert.ok(app.byId("decision-row-ask-1"));
+
+  // chat-asks.json change triggers an immediate reload.
+  app.watches.at(-1).trigger(["/fictional/firstmate/state/chat-asks.json"]);
+  await app.flush();
+  assert.equal(app.readCalls.length, 2);
+  assert.equal(app.byId("decision-row-ask-1"), undefined);
+  assert.ok(app.byId("decision-row-ask-2"));
+});
+
+test("FmDecisions List-first flow: preserves file order, renders optional detail and recommendation, navigates, and closes", async () => {
+  const file = makeChatAsksJson([
+    makeAsk({ id: "ask-b", question: "Question B first in file", detail: "Detail for B", recommended: "B" }),
+    makeAsk({ id: "ask-a", question: "Question A second in file", detail: null, recommended: null }),
+  ]);
+  const app = await mountDecisions({ file });
+
   assert.ok(app.byId("decisions-list-view"));
+  const rows = app.render().filter((x) => x.id?.startsWith("decision-row-title-")).map((x) => x.text);
+  assert.deepEqual(rows, ["Question B first in file", "Question A second in file"]);
   assert.equal(app.byId("decision-num-1")?.text, "1");
   assert.equal(app.byId("decision-num-2")?.text, "2");
-  assert.equal(app.byId("decision-prio-task:hold-one")?.text, "P1");
-  assert.equal(app.byId("decision-prio-task:hold-two"), undefined);
+  assert.equal(app.byId("decision-rec-ask-b")?.text, "Rec: B");
+  assert.equal(app.byId("decision-rec-ask-a"), undefined);
 
-  // Press "2" outside editor -> opens detail for hold-two.
-  const root = app.byId("fm-decisions-root");
-  root.keyDown({ key: "2", modifiers: {} }, app.cx);
+  // Open row 1 (has detail and recommendation).
+  app.press("1");
   assert.ok(app.byId("decisions-detail-view"));
-  assert.equal(app.byId("detail-title")?.text, "Second decision");
+  assert.equal(app.byId("detail-title")?.text, "Question B first in file");
+  assert.match(app.byId("detail-ask-detail")?.text ?? "", /Detail for B/);
+  assert.match(app.byId("detail-recommendation")?.text ?? "", /B · Side-panel form/);
 
-  // Click back -> returns to list view.
+  // Go back, open row 2 (omits detail and recommendation).
   app.byId("decision-back").click({}, app.cx);
   assert.ok(app.byId("decisions-list-view"));
+  app.press("2");
+  assert.equal(app.byId("detail-title")?.text, "Question A second in file");
+  assert.equal(app.byId("detail-ask-detail"), undefined);
+  assert.equal(app.byId("detail-recommendation"), undefined);
 
   // Close via × and via Esc.
   app.byId("decisions-close").click({}, app.cx);
@@ -684,150 +601,222 @@ test("FmDecisions List-first flow: opens numbered list, navigates by number, goe
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1", "overlay-decisions-1"]);
 });
 
-test("FmDecisions routes by stable task identity across reorder and never submits Enter or merges PRs", async () => {
-  const initialSnap = makeSnapshot([
-    makeRecord({ id: "hold-alpha", title: "Alpha choice", hold_set: "2026-11-11T01:00:00Z" }),
-    makeRecord({
-      id: "hold-pr-approval",
-      title: "Approve merge of decision-summary PR?",
-      repo: "firstmate-board",
-      hold_set: "2026-11-11T02:00:00Z",
-      hold_reason: "Approve merge of PR #42? | A: Approve merge | B: Hold for review | Recommended: A",
+test("FmDecisions routes by stable ask ID across file reorder and never runs Board snapshots, Enter, or merges", async () => {
+  const initialFile = makeChatAsksJson([
+    makeAsk({ id: "ask-alpha", question: "Alpha choice" }),
+    makeAsk({
+      id: "ask-merge-review",
+      question: "Approve merge of PR #42?",
+      options: [
+        { key: "A", label: "Approve merge" },
+        { key: "B", label: "Hold for review" },
+      ],
+      recommended: "A",
     }),
   ]);
-  // Reordered snapshot: a brand-new older hold arrives at #1, shifting hold-pr-approval from #2 to #3.
-  const reorderedSnap = makeSnapshot([
-    makeRecord({ id: "hold-urgent-new", title: "New oldest hold", hold_set: "2026-11-10T23:00:00Z" }),
-    makeRecord({ id: "hold-alpha", title: "Alpha choice", hold_set: "2026-11-11T01:00:00Z" }),
-    makeRecord({
-      id: "hold-pr-approval",
-      title: "Approve merge of decision-summary PR?",
-      repo: "firstmate-board",
-      hold_set: "2026-11-11T02:00:00Z",
-      hold_reason: "Approve merge of PR #42? | A: Approve merge | B: Hold for review | Recommended: A",
+  const reorderedFile = makeChatAsksJson([
+    makeAsk({ id: "ask-urgent-new", question: "New top question" }),
+    makeAsk({ id: "ask-alpha", question: "Alpha choice" }),
+    makeAsk({
+      id: "ask-merge-review",
+      question: "Approve merge of PR #42?",
+      options: [
+        { key: "A", label: "Approve merge" },
+        { key: "B", label: "Hold for review" },
+      ],
+      recommended: "A",
     }),
   ]);
 
-  const app = await mountDecisions({ snapshots: [initialSnap, reorderedSnap] });
-
-  // Open row #2 (hold-pr-approval).
+  const app = await mountDecisions({ files: [initialFile, reorderedFile] });
   app.press("2");
-  assert.equal(app.byId("detail-task-ids")?.text, "hold-pr-approval");
+  assert.equal(app.byId("detail-ask-id")?.text, "ask-merge-review");
 
-  // Refresh while on detail page -> list reorders, hold-pr-approval is now #3, detail stays on hold-pr-approval!
+  // Refresh while on detail page -> list reorders, ask-merge-review shifts from #2 to #3, detail stays locked on it.
   app.byId("decisions-refresh").click({}, app.cx);
   await app.flush();
-  assert.equal(app.byId("detail-task-ids")?.text, "hold-pr-approval");
+  assert.equal(app.byId("detail-ask-id")?.text, "ask-merge-review");
   assert.match(app.byId("decision-position")?.text ?? "", /#3 of 3/);
 
-  // Choose option A and draft reply.
   app.byId("decision-opt-A").click({}, app.cx);
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
 
-  // Draft pasted into Firstmate input using stable task id, never hc send, never gh/git merge!
-  assert.deepEqual(app.pastedLines, ["[Board answer] hold-pr-approval: A (Approve merge) "]);
+  assert.deepEqual(app.pastedLines, ["[Chat answer] ask-merge-review: A Approve merge "]);
   assert.deepEqual(app.commands.map((c) => [c.name, c.args?.terminal ?? c.args?.id]), [
     ["agent.focus", "t-firstmate"],
     ["terminal.paste", undefined],
     ["closeOverlay", "overlay-decisions-1"],
     ["agent.focus", "t-firstmate"],
   ]);
-  // Every program the documented draft route and snapshot read may run, over the full argv.
+
+  // Reads only state/chat-asks.json; never runs fm-fleet-snapshot.sh, hc send, or gh/git merge.
+  assert.equal(app.readCalls.every((p) => p === "/fictional/firstmate/state/chat-asks.json"), true);
   const home = "/fictional/firstmate";
   const isShell = ({ args }) => args[1] === "sh";
   const argvs = new Set(app.execCalls.filter((e) => !isShell(e)).map(({ cmd, args }) => [cmd, ...args].join(" ")));
   assert.deepEqual([...argvs].sort(), [
-    `/usr/bin/env FM_HOME=${home} ${home}/bin/fm-fleet-snapshot.sh --json`,
     `/usr/bin/env FM_HOME=${home} ${home}/bin/fm-inbox.sh ready`,
     "/usr/bin/env LC_ALL=en_US.UTF-8 osascript -e clipboard info",
     '/usr/bin/env LC_ALL=en_US.UTF-8 osascript -l JavaScript -e ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.changeCount',
     "hc get t-firstmate --json",
     "hc ls --json",
   ]);
-  // The clipboard shell scripts run only clipboard, temp-file, and shell builtin commands.
   const shellWords = app.execCalls.filter(isShell).flatMap(({ args }) =>
     args[3].split(/\|\||&&|[;|{}]|\$\(|\)/).map((part) => part.trim().replace(/^(if|then) /, "").split(/[\s=]/)[0]));
   const allowed = ["[", "exit", "f", "fi", "mktemp", "pbcopy", "pbpaste", "printf", "rm", "s", ""];
   assert.deepEqual([...new Set(shellWords)].filter((w) => !allowed.includes(w)), []);
   assert.ok(shellWords.includes("pbcopy"));
 
-  // Closes and requests focus on Firstmate's terminal with the draft unsent.
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
   assert.equal(app.clipboard(), "original clipboard");
   assert.deepEqual(app.terminalKeys, []);
 });
 
-test("FmDecisions handles multiline free text without editor digit hijacking, closes on success, and reopens the hold as never drafted", async () => {
-  const snap = makeSnapshot([
-    makeRecord({ id: "hold-1", title: "First question", hold_set: "2026-11-11T01:00:00Z" }),
-    makeRecord({ id: "hold-2", title: "Second question", hold_set: "2026-11-11T02:00:00Z" }),
+test("FmDecisions handles multiline free text without inventing an option key, closes on success, and reopens as never drafted", async () => {
+  const file = makeChatAsksJson([
+    makeAsk({ id: "ask-1", question: "First question" }),
+    makeAsk({ id: "ask-2", question: "Second question" }),
   ]);
+  const storage = makeMemoryStorage();
+  const sharedState = new Map();
 
-  const app = await mountDecisions({ snapshot: snap });
-  app.byId("fm-decisions-root").keyDown({ key: "2", modifiers: {} }, app.cx);
+  const app = await mountDecisions({ file, storage, sharedState });
+  app.press("2");
   app.byId("decision-opt-free").click({}, app.cx);
 
-  // While editor is focused, pressing "1" must NOT jump to hold-1.
+  // While editor is focused, pressing "1" must NOT jump to ask-1.
   app.typeFreeText("Line 1: keep the pilot flag\nLine 2: revisit after 2 days");
-  app.byId("fm-decisions-root").keyDown({ key: "1", modifiers: {} }, app.cx);
-  assert.equal(app.byId("detail-task-ids")?.text, "hold-2");
+  app.press("1");
+  assert.equal(app.byId("detail-ask-id")?.text, "ask-2");
 
-  // Draft multiline reply -> single-line safe paste and overlay closes cleanly.
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
   assert.deepEqual(app.pastedLines, [
-    "[Board answer] hold-2: Line 1: keep the pilot flag Line 2: revisit after 2 days ",
+    "[Chat answer] ask-2: Line 1: keep the pilot flag Line 2: revisit after 2 days ",
   ]);
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 
-  // Reopening before Firstmate records the answer presents the hold exactly as one never drafted.
-  await app.reopen();
-  const fresh = await mountDecisions({ snapshot: snap });
+  // Reopening against the same still-pending file renders identically to a never-drafted popup.
+  const reopened = await mountDecisions({ file, storage, sharedState });
+  const fresh = await mountDecisions({ file });
   const presented = (popup) => popup.render().map(({ id, text, click }) => [id, text, Boolean(click)]);
-  assert.ok(app.byId("decision-row-task:hold-2"));
-  assert.deepEqual(presented(app), presented(fresh));
-  for (const popup of [app, fresh]) popup.press("2");
-  assert.equal(app.byId("detail-task-ids")?.text, "hold-2");
-  assert.deepEqual(presented(app), presented(fresh));
-  for (const popup of [app, fresh]) popup.byId("decision-opt-free").click({}, popup.cx);
-  assert.deepEqual(presented(app), presented(fresh));
-  assert.equal(app.textareaState.value(), "");
+  assert.ok(reopened.byId("decision-row-ask-2"));
+  assert.deepEqual(presented(reopened), presented(fresh));
+  for (const popup of [reopened, fresh]) popup.press("2");
+  assert.equal(reopened.byId("detail-ask-id")?.text, "ask-2");
+  assert.deepEqual(presented(reopened), presented(fresh));
+  for (const popup of [reopened, fresh]) popup.byId("decision-opt-free").click({}, popup.cx);
+  assert.deepEqual(presented(reopened), presented(fresh));
+  assert.equal(reopened.textareaState.value(), "");
 });
 
-test("FmDecisions retains last known holds and surfaces an error banner when refresh fails", async () => {
-  const initialSnap = makeSnapshot([
-    makeRecord({ id: "hold-one", title: "First pending hold", hold_set: "2026-11-11T01:00:00Z" }),
-    makeRecord({ id: "hold-two", title: "Second pending hold", hold_set: "2026-11-11T02:00:00Z" }),
-  ]);
-  const updatedSnap = makeSnapshot([
-    makeRecord({ id: "hold-two", title: "Second pending hold", hold_set: "2026-11-11T02:00:00Z" }),
-  ]);
+test("FmDecisions succeeds when agent.focus moves keyboard focus to the target terminal, but refuses pre-handoff focus loss or target terminal drift", async () => {
+  const file = makeChatAsksJson([makeAsk({ id: "ask-1" })]);
 
-  const app = await mountDecisions({
-    snapshots: [initialSnap, new Error("snapshot exited 2"), updatedSnap],
+  // 1. agent.focus moves modeled keyboard focus to t-firstmate (default agentFocusMovesKeyboard: true) -> succeeds!
+  const moved = await mountDecisions({ file, agentFocusMovesKeyboard: true });
+  moved.press("1");
+  moved.byId("decision-opt-A").click({}, moved.cx);
+  moved.byId("decision-draft-submit").click({}, moved.cx);
+  await moved.flush();
+  assert.deepEqual(moved.pastedLines, ["[Chat answer] ask-1: A Inline cell editor "]);
+  assert.deepEqual(moved.closedOverlays, ["overlay-decisions-1"]);
+
+  // 2. Pre-handoff keyboard loss (before agent.focus) -> refuses without pasting and reclaims popup focus.
+  let preLost;
+  preLost = await mountDecisions({
+    file,
+    execHandler: async (_cmd, args) => {
+      if (args.join(" ").includes("clipboard info")) preLost.clickTerminal();
+    },
   });
+  preLost.press("1");
+  preLost.byId("decision-opt-A").click({}, preLost.cx);
+  preLost.byId("decision-draft-submit").click({}, preLost.cx);
+  await preLost.flush();
+  assert.deepEqual(preLost.pastedLines, []);
+  assert.equal(preLost.clipboard(), "original clipboard");
+  assert.match(preLost.byId("decision-action-error")?.text ?? "", /lost the keyboard/);
+  assert.equal(preLost.keyboard(), "popup");
+  assert.deepEqual(preLost.closedOverlays, []);
 
-  // Trigger failing refresh -> error banner shown, last known holds retained.
-  app.byId("decisions-refresh").click({}, app.cx);
-  await app.flush();
-  assert.match(app.byId("decisions-error-banner")?.text ?? "", /Refresh failed.*snapshot exited 2.*unconfirmed/i);
-  assert.ok(app.byId("decision-row-task:hold-one"));
-  assert.ok(app.byId("decision-row-task:hold-two"));
+  // 3. Target terminal drifts to another pane after agent.focus -> refuses before terminal.paste and restores clipboard.
+  let drifted;
+  drifted = await mountDecisions({
+    file,
+    execHandler: async (_cmd, args) => {
+      if (args.join(" ").includes('"$1" | pbcopy')) drifted.setPaneTerminal("t-other");
+    },
+  });
+  drifted.press("1");
+  drifted.byId("decision-opt-A").click({}, drifted.cx);
+  drifted.byId("decision-draft-submit").click({}, drifted.cx);
+  await drifted.flush();
+  assert.deepEqual(drifted.pastedLines, []);
+  assert.equal(drifted.clipboard(), "original clipboard");
+  assert.match(drifted.byId("decision-action-error")?.text ?? "", /Firstmate terminal focus changed/);
+  assert.equal(drifted.keyboard(), "popup");
+  assert.deepEqual(drifted.closedOverlays, []);
+});
 
-  // Trigger succeeding refresh -> error banner clears and list updates to snapshot truth.
-  app.byId("decisions-refresh").click({}, app.cx);
+test("FmDecisions resolves home in props > layout > blank public-safe default order", async () => {
+  const file = makeChatAsksJson([makeAsk({ id: "ask-layout", question: "Opened via Cmd+K" })]);
+  const layoutObj = {
+    id: "root",
+    children: [
+      { id: "board", type: "block", content: { mod: "fm-board", props: { home: "/fictional/from-layout" } } },
+    ],
+  };
+
+  // props().home takes precedence over layout().
+  const fromProps = await mountDecisions({ file, home: "/fictional/from-props", layoutObj });
+  assert.equal(fromProps.readCalls[0], "/fictional/from-props/state/chat-asks.json");
+
+  // Falls back to layout() fm-board block when props().home is empty.
+  const fromLayout = await mountDecisions({ file, home: "", layoutObj });
+  assert.equal(fromLayout.byId("decision-row-title-ask-layout")?.text, "Opened via Cmd+K");
+  assert.equal(fromLayout.readCalls[0], "/fictional/from-layout/state/chat-asks.json");
+
+  // With both blank, public-safe DEFAULT_HOME is blank -> shows setup card without reading files.
+  const none = await mountDecisions({ file, home: "", layoutObj: { id: "root", children: [] } });
+  assert.ok(none.byId("decisions-no-home"));
+  none.byId("decisions-refresh").click({}, none.cx);
+  await none.flush();
+  assert.deepEqual(none.readCalls, []);
+  assert.deepEqual(none.execCalls, []);
+});
+
+test("FmDecisions supports free-text-only asks and closes cleanly after drafting", async () => {
+  const file = makeChatAsksJson([
+    makeAsk({
+      id: "ask-free-only",
+      question: "What cache TTL should we use?",
+      detail: "No presets — specify TTL and rollout note.",
+      options: [],
+      recommended: null,
+    }),
+  ]);
+
+  const app = await mountDecisions({ file });
+  app.press("1");
+  assert.ok(app.byId("decision-free-editor"));
+  assert.equal(app.byId("decision-options"), undefined);
+  assert.equal(app.byId("decision-draft-submit")?.click, null);
+
+  app.typeFreeText("Use 15m TTL\nRoll out to staging first");
+  app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
-  assert.equal(app.byId("decisions-error-banner"), undefined);
-  assert.equal(app.byId("decision-row-task:hold-one"), undefined);
-  assert.ok(app.byId("decision-row-task:hold-two"));
+  assert.deepEqual(app.pastedLines, ["[Chat answer] ask-free-only: Use 15m TTL Roll out to staging first "]);
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+  assert.deepEqual(app.commands.map((c) => c.name), ["agent.focus", "terminal.paste", "closeOverlay", "agent.focus"]);
 });
 
 test("FmDecisions stays open with an error when Firstmate terminal is absent or the clipboard would not survive", async () => {
-  const snap = makeSnapshot([makeRecord({ id: "hold-err", title: "Error test" })]);
+  const file = makeChatAsksJson([makeAsk({ id: "ask-err", question: "Error test" })]);
 
-  const noTerm = await mountDecisions({ snapshot: snap, terminalId: null });
-  noTerm.byId("fm-decisions-root").keyDown({ key: "1", modifiers: {} }, noTerm.cx);
+  const noTerm = await mountDecisions({ file, terminalId: null });
+  noTerm.press("1");
   noTerm.byId("decision-opt-A").click({}, noTerm.cx);
   noTerm.byId("decision-draft-submit").click({}, noTerm.cx);
   await noTerm.flush();
@@ -835,10 +824,9 @@ test("FmDecisions stays open with an error when Firstmate terminal is absent or 
   assert.deepEqual(noTerm.closedOverlays, []);
   assert.deepEqual(noTerm.pastedLines, []);
 
-  // Clipboard classes pbpaste/pbcopy cannot restore; a URL type beside plain text is restorable.
   for (const types of ["TIFF picture, 1234", "«class PDF », 9, string, 3", "«class BMP », 9", "«class heic», 9",
     "«class 8BPS», 9", "«class icns», 9", "«class jp2 », 9", "alias, 9", "«class fss », 9", "«class furl», 9", "«class RTFD», 9, string, 3"]) {
-    const app = await mountDecisions({ snapshot: snap, clipboardTypes: types });
+    const app = await mountDecisions({ file, clipboardTypes: types });
     app.press("1");
     app.byId("decision-opt-A").click({}, app.cx);
     app.byId("decision-draft-submit").click({}, app.cx);
@@ -847,7 +835,7 @@ test("FmDecisions stays open with an error when Firstmate terminal is absent or 
     assert.deepEqual(app.closedOverlays, []);
     assert.deepEqual(app.pastedLines, []);
   }
-  const url = await mountDecisions({ snapshot: snap, clipboardTypes: "«class urln», 9, string, 3" });
+  const url = await mountDecisions({ file, clipboardTypes: "«class urln», 9, string, 3" });
   url.press("1");
   url.byId("decision-opt-A").click({}, url.cx);
   url.byId("decision-draft-submit").click({}, url.cx);
@@ -856,94 +844,26 @@ test("FmDecisions stays open with an error when Firstmate terminal is absent or 
   assert.deepEqual(url.closedOverlays, ["overlay-decisions-1"]);
 });
 
-test("FmDecisions resolves Firstmate home from layout() when opened via mod.open without props.home", async () => {
-  const snap = makeSnapshot([makeRecord({ id: "hold-from-layout", title: "Opened via Cmd+K" })]);
-  const layoutObj = {
-    id: "root",
-    children: [
-      { id: "board", type: "block", content: { mod: "fm-board", props: { home: "/fictional/from-layout" } } },
-    ],
-  };
-  const app = await mountDecisions({ snapshot: snap, home: "", layoutObj });
-  assert.equal(app.byId("decision-row-title-task:hold-from-layout")?.text, "Opened via Cmd+K");
-  const snapCall = app.execCalls.find((c) => c.args.join(" ").includes("fm-fleet-snapshot.sh"));
-  assert.ok(snapCall?.args.includes("FM_HOME=/fictional/from-layout"));
+const twoAsks = () => makeChatAsksJson([
+  makeAsk({ id: "ask-1", question: "First ask" }),
+  makeAsk({ id: "ask-2", question: "Second ask" }),
+]);
 
-  const none = await mountDecisions({ snapshot: snap, home: "", layoutObj: { id: "root", children: [] } });
-  assert.ok(none.byId("decisions-no-home"));
-  none.byId("decisions-refresh").click({}, none.cx);
-  await none.flush();
-  assert.deepEqual(none.execCalls, []);
-});
-
-test("FmDecisions supports free-text-only holds and closes cleanly after drafting", async () => {
-  const initialSnap = makeSnapshot([
-    makeRecord({
-      id: "hold-free-only",
-      title: "Explain desired cache TTL",
-      hold_reason: "No preset options — write the desired cache TTL and rollout note.",
-      hold_set: "2026-11-11T01:00:00Z",
-    }),
-  ]);
-
-  const app = await mountDecisions({ snapshot: initialSnap });
-  app.byId("fm-decisions-root").keyDown({ key: "1", modifiers: {} }, app.cx);
-  // Free-text-only hold shows editor directly without needing a preset toggle.
-  assert.ok(app.byId("decision-free-editor"));
-  assert.equal(app.byId("decision-options"), undefined);
-
-  // Blank text cannot draft (button is disabled -> no click handler).
-  assert.equal(app.byId("decision-draft-submit")?.click, null);
-
-  app.typeFreeText("Use 15m TTL\nRoll out to staging first");
+function startDraft(app) {
+  app.press("1");
+  app.byId("decision-opt-A").click({}, app.cx);
   app.byId("decision-draft-submit").click({}, app.cx);
-  await app.flush();
-  assert.deepEqual(app.pastedLines, ["[Board answer] hold-free-only: Use 15m TTL Roll out to staging first "]);
-  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
-  assert.deepEqual(app.commands.map((c) => c.name), ["agent.focus", "terminal.paste", "closeOverlay", "agent.focus"]);
-});
+}
 
-test("FmDecisions initial load failure shows load-failed state instead of falsely claiming no pending holds", async () => {
-  const app = await mountDecisions({ snapshots: [new Error("snapshot exited 1")] });
-  assert.ok(app.byId("decisions-error-banner"));
-  assert.ok(app.byId("decisions-load-failed"));
-  assert.equal(app.byId("decisions-empty"), undefined);
-});
+test("FmDecisions presents an updated ask as a fresh question with no inherited unsent choice or text", async () => {
+  const before = makeChatAsksJson([makeAsk({ id: "ask-again", question: "Original question?" })]);
+  const updated = makeChatAsksJson([makeAsk({ id: "ask-again", question: "Updated question?" })]);
+  const app = await mountDecisions({ files: [before, updated, updated] });
 
-test("FmDecisions shows the complete hold reason, and each distinct reason of a topic with its tasks", async () => {
-  const single = await mountDecisions({ snapshot: makeSnapshot([makeRecord({ id: "one", hold_reason: "q | ctx line | A: x" })]) });
-  single.press("1");
-  assert.equal(single.byId("detail-hold-reason")?.text, "HOLD DETAIL q | ctx line | A: x");
-
-  const lead = "[topic=rollout] Choose rollout | A: Canary | B: All";
-  const topic = await mountDecisions({
-    snapshot: makeSnapshot([
-      makeRecord({ id: "task-a", hold_reason: lead }),
-      makeRecord({ id: "task-b", hold_reason: "[topic=rollout] Beta also needs a migration window" }),
-      makeRecord({ id: "task-c", hold_reason: lead }),
-    ]),
-  });
-  topic.press("1");
-  assert.equal(topic.byId("detail-hold-reason-1")?.text, `task-a, task-c ${lead}`);
-  assert.equal(topic.byId("detail-hold-reason-2")?.text, "task-b [topic=rollout] Beta also needs a migration window");
-  assert.equal(topic.byId("detail-hold-reason-3"), undefined);
-});
-
-test("FmDecisions presents a re-held task as a fresh hold with no inherited unsent choice or text", async () => {
-  const before = makeRecord({ id: "hold-again", title: "Ask again" });
-  const block = resolution("released", ["A (Inline cell editor)"]);
-  const reheld = makeRecord({
-    id: "hold-again",
-    title: "Ask again",
-    hold_set: "2026-11-11T04:00:00Z",
-    body_lines: ["Captain hold set: 2026-11-11T04:00:00Z", ...block],
-  });
-  const app = await mountDecisions({ snapshots: [makeSnapshot([before]), makeSnapshot([reheld]), makeSnapshot([reheld])] });
   app.press("1");
   app.byId("decision-opt-free").click({}, app.cx);
-  app.typeFreeText("draft for old hold");
+  app.typeFreeText("draft for old question");
 
-  // Refresh brings the re-held instance -> old detail shows decision-gone, inbox opens fresh hold with empty draft.
   app.byId("decisions-refresh").click({}, app.cx);
   await app.flush();
   assert.ok(app.byId("decision-gone"));
@@ -954,15 +874,11 @@ test("FmDecisions presents a re-held task as a fresh hold with no inherited unse
   app.byId("decision-opt-B").click({}, app.cx);
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
-  assert.equal(app.pastedLines.at(-1), "[Board answer] hold-again: B (Side-panel form) ");
+  assert.equal(app.pastedLines.at(-1), "[Chat answer] ask-again: B Side-panel form ");
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });
 
 test("FmDecisions runs one draft at a time and blocks navigation and closing until clipboard restore finishes", async () => {
-  const snap = makeSnapshot([
-    makeRecord({ id: "hold-1", hold_set: "2026-11-11T01:00:00Z" }),
-    makeRecord({ id: "hold-2", hold_set: "2026-11-11T02:00:00Z" }),
-  ]);
   const gate = (match) => {
     const g = { reached: false };
     g.opened = new Promise((resolve) => { g.open = resolve; });
@@ -972,9 +888,8 @@ test("FmDecisions runs one draft at a time and blocks navigation and closing unt
     return g;
   };
 
-  // While the terminal is still being found: no second draft from this hold or another one.
   const lookup = gate("fm-inbox.sh");
-  const one = await mountDecisions({ snapshot: snap, execHandler: lookup.handler });
+  const one = await mountDecisions({ file: twoAsks(), execHandler: lookup.handler });
   one.press("2");
   one.byId("decision-opt-B").click({}, one.cx);
   assert.ok(one.byId("decision-draft-submit")?.click);
@@ -988,12 +903,11 @@ test("FmDecisions runs one draft at a time and blocks navigation and closing unt
   lookup.open();
   await one.flush();
   await one.flush();
-  assert.deepEqual(one.pastedLines, ["[Board answer] hold-1: A (Inline cell editor) "]);
+  assert.deepEqual(one.pastedLines, ["[Chat answer] ask-1: A Inline cell editor "]);
   assert.deepEqual(one.closedOverlays, ["overlay-decisions-1"]);
 
-  // Navigation, choices, and closing wait until the clipboard is restored.
   const restore = gate('pbcopy < "$1"');
-  const two = await mountDecisions({ snapshot: snap, execHandler: restore.handler });
+  const two = await mountDecisions({ file: twoAsks(), execHandler: restore.handler, agentFocusMovesKeyboard: false });
   two.press("1");
   two.byId("decision-opt-A").click({}, two.cx);
   two.byId("decision-draft-submit").click({}, two.cx);
@@ -1004,7 +918,7 @@ test("FmDecisions runs one draft at a time and blocks navigation and closing unt
   two.byId("decision-opt-free").click({}, two.cx);
   for (const key of ["escape", "backspace", "2", "enter"]) two.press(key);
   assert.deepEqual(two.closedOverlays, []);
-  assert.equal(two.byId("detail-task-ids")?.text, "hold-1");
+  assert.equal(two.byId("detail-ask-id")?.text, "ask-1");
   assert.equal(two.byId("decision-free-editor"), undefined);
   restore.open();
   await two.flush();
@@ -1013,20 +927,8 @@ test("FmDecisions runs one draft at a time and blocks navigation and closing unt
   assert.deepEqual(two.closedOverlays, ["overlay-decisions-1"]);
 });
 
-const twoHolds = () => makeSnapshot([
-  makeRecord({ id: "hold-1", hold_set: "2026-11-11T01:00:00Z" }),
-  makeRecord({ id: "hold-2", hold_set: "2026-11-11T02:00:00Z" }),
-]);
-
-function startDraft(app) {
-  app.press("1");
-  app.byId("decision-opt-A").click({}, app.cx);
-  app.byId("decision-draft-submit").click({}, app.cx);
-}
-
 test("a successful draft closes the popup and issues agent.focus for Firstmate without any held-key guard", async () => {
-  const app = await mountDecisions({ snapshot: twoHolds() });
-  // Unmatched keyDown events (e.g. Shift+symbol typing or missing keyUp) must never strand the popup open.
+  const app = await mountDecisions({ file: twoAsks() });
   app.keyDown("!", { shift: true });
   startDraft(app);
   await app.flush();
@@ -1046,7 +948,7 @@ test("a successful draft closes the popup and issues agent.focus for Firstmate w
 test("a draft that fails leaves the popup open and usable without pasting", async () => {
   for (const match of ["mktemp", '"$1" | pbcopy']) {
     const app = await mountDecisions({
-      snapshot: twoHolds(),
+      file: twoAsks(),
       execHandler: async (_cmd, args) => (args.join(" ").includes(match) ? { code: 3, stdout: "", stderr: "" } : undefined),
     });
     startDraft(app);
@@ -1058,25 +960,7 @@ test("a draft that fails leaves the popup open and usable without pasting", asyn
     app.press("enter");
     app.press("2");
     assert.deepEqual(app.terminalKeys, []);
-    assert.equal(app.byId("detail-task-ids")?.text, "hold-2");
-  }
-});
-
-test("nothing is pasted if the modeled keyboard focus leaves the popup before paste, and the popup reclaims focus", async () => {
-  let clicked;
-  clicked = await mountDecisions({
-    snapshot: twoHolds(),
-    execHandler: async (_cmd, args) => { if (args.join(" ").includes('"$1" | pbcopy')) clicked.clickTerminal(); },
-  });
-  const stolen = await mountDecisions({ snapshot: twoHolds(), stealKeyboard: true });
-  for (const app of [clicked, stolen]) {
-    startDraft(app);
-    await app.flush();
-    assert.deepEqual(app.pastedLines, []);
-    assert.equal(app.clipboard(), "original clipboard");
-    assert.match(app.byId("decision-action-error")?.text ?? "", /lost the keyboard/);
-    assert.equal(app.keyboard(), "popup");
-    assert.deepEqual(app.closedOverlays, []);
+    assert.equal(app.byId("detail-ask-id")?.text, "ask-2");
   }
 });
 
@@ -1091,34 +975,44 @@ test("a reply changed while its draft is prepared is never pasted as it was", as
     app.view.handle.focus();
   };
   const cases = [
-    { start: choose("A"), change: choose("B"), redraft: "hold-1: B (Side-panel form)" },
-    { start: choose("A"), change: (app) => { write("my words")(app); leaveEditor(app); }, redraft: "hold-1: my words" },
-    { start: write("first words"), change: choose("B"), redraft: "hold-1: B (Side-panel form)" },
+    { start: choose("A"), change: choose("B"), redraft: "ask-1: B Side-panel form" },
+    { start: choose("A"), change: (app) => { write("my words")(app); leaveEditor(app); }, redraft: "ask-1: my words" },
+    { start: write("first words"), change: choose("B"), redraft: "ask-1: B Side-panel form" },
     {
       start: write("first words"),
       change: (app) => { app.typeFreeText("corrected words"); leaveEditor(app); },
-      redraft: "hold-1: corrected words",
+      redraft: "ask-1: corrected words",
     },
-    { start: choose("A"), change: (app) => { app.press("2"); choose("B")(app); }, redraft: "hold-2: B (Side-panel form)" },
+    { start: choose("A"), change: (app) => { app.press("2"); choose("B")(app); }, redraft: "ask-2: B Side-panel form" },
     {
       start: choose("A"),
       change: (app) => { app.press("backspace"); app.press("2"); write("other words")(app); leaveEditor(app); },
-      redraft: "hold-2: other words",
+      redraft: "ask-2: other words",
     },
   ];
-  for (const stage of ["fm-inbox.sh", "fm-fleet-snapshot.sh"]) {
+  for (const stage of ["fm-inbox.sh", "chat-asks.json"]) {
     for (const { start, change, redraft } of cases) {
       let open;
       let armed = false;
       let reached = false;
       const opened = new Promise((resolve) => { open = resolve; });
       const app = await mountDecisions({
-        snapshot: twoHolds(),
-        execHandler: async (_cmd, args) => {
-          if (!armed || !args.join(" ").includes(stage)) return;
-          reached = true;
-          await opened;
-        },
+        file: twoAsks(),
+        execHandler: stage === "fm-inbox.sh"
+          ? async (_cmd, args) => {
+              if (!armed || !args.join(" ").includes(stage)) return;
+              reached = true;
+              await opened;
+            }
+          : null,
+        readHandler: stage === "chat-asks.json"
+          ? async (path) => {
+              if (!armed || !path.endsWith(stage)) return undefined;
+              reached = true;
+              await opened;
+              return undefined;
+            }
+          : null,
       });
       app.press("1");
       start(app);
@@ -1134,11 +1028,11 @@ test("a reply changed while its draft is prepared is never pasted as it was", as
       assert.deepEqual(app.commands, []);
       assert.equal(app.clipboard(), "original clipboard");
       assert.deepEqual(app.closedOverlays, []);
-      assert.match(app.byId("decision-action-error")?.text ?? "", /^hold-1: A reply changed while drafting, so nothing was drafted/);
+      assert.match(app.byId("decision-action-error")?.text ?? "", /^ask-1: A reply changed while drafting, so nothing was drafted/);
 
       app.byId("decision-draft-submit").click({}, app.cx);
       await app.flush();
-      assert.deepEqual(app.pastedLines, [`[Board answer] ${redraft} `]);
+      assert.deepEqual(app.pastedLines, [`[Chat answer] ${redraft} `]);
       assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
     }
   }
@@ -1149,7 +1043,7 @@ test("a draft never takes the keyboard from an editor opened before the paste", 
     let app;
     let reached = false;
     app = await mountDecisions({
-      snapshot: twoHolds(),
+      file: twoAsks(),
       execHandler: async (_cmd, args) => {
         if (args.join(" ").includes("fm-inbox.sh")) {
           app.press("2");
@@ -1167,35 +1061,35 @@ test("a draft never takes the keyboard from an editor opened before the paste", 
     assert.equal(app.keyboard(), "editor");
     assert.deepEqual(app.pastedLines, []);
     assert.equal(app.clipboard(), "original clipboard");
-    assert.match(app.byId("decision-action-error")?.text ?? "", /^hold-1: A reply is being edited, so nothing was drafted/);
+    assert.match(app.byId("decision-action-error")?.text ?? "", /^ask-1: A reply is being edited, so nothing was drafted/);
     assert.equal(app.textareaState.value(), "still typing");
     assert.deepEqual(app.closedOverlays, []);
   }
 });
 
-test("a hold replaced, answered, or removed while its draft is prepared is never pasted", async () => {
-  const held = (overrides) => makeSnapshot([makeRecord({ id: "hold-1", ...overrides })]);
+test("an ask removed, updated, or invalidated in state/chat-asks.json before paste is never pasted", async () => {
   const replacements = [
-    held({ hold_set: "2026-11-11T04:00:00Z" }),
-    held({ hold_reason: "A different question? | A: Yes | B: No" }),
-    held({ ...doneFields, body_lines: resolution("answered", ["B (Side-panel form)"]) }),
-    makeSnapshot([]),
+    makeChatAsksJson([makeAsk({ id: "ask-1", question: "A different question?" })]),
+    makeChatAsksJson([makeAsk({ id: "ask-1", options: [{ key: "A", label: "Different label" }] })]),
+    makeChatAsksJson([makeAsk({ id: "ask-2", question: "Only second remains" })]),
+    makeChatAsksJson([]),
+    null,
   ];
   for (const after of replacements) {
-    const lookup = await mountDecisions({ snapshots: [twoHolds(), after] });
+    const lookup = await mountDecisions({ files: [twoAsks(), after] });
     startDraft(lookup);
     await lookup.flush();
-    assert.deepEqual(lookup.commands, [], "found by the fresh snapshot before focusing Firstmate");
+    assert.deepEqual(lookup.commands, [], "found by fresh file re-read before focusing Firstmate");
     assert.equal(lookup.execCalls.some((c) => c.args.join(" ").includes("clipboard info")), false);
 
     let late;
     let replaced = false;
     late = await mountDecisions({
-      snapshots: [twoHolds(), twoHolds(), after],
+      files: [twoAsks(), twoAsks(), after],
       execHandler: async (_cmd, args) => {
         if (replaced || !args.join(" ").includes('"$1" | pbcopy')) return;
         replaced = true;
-        late.press("r");
+        late.watches.at(-1).trigger(["/fictional/firstmate/state/chat-asks.json"]);
         await new Promise((r) => setImmediate(r));
       },
     });
@@ -1203,22 +1097,27 @@ test("a hold replaced, answered, or removed while its draft is prepared is never
     await late.flush();
     for (const app of [lookup, late]) {
       assert.deepEqual(app.pastedLines, []);
-      assert.match(app.byId("decision-action-error")?.text ?? "", /hold changed or is no longer pending, so nothing was drafted/);
+      assert.match(app.byId("decision-action-error")?.text ?? "", /changed or is no longer waiting in chat, so nothing was drafted/);
       assert.deepEqual(app.closedOverlays, []);
       assert.equal(app.clipboard(), "original clipboard");
     }
   }
 
-  const broken = await mountDecisions({ snapshots: [twoHolds(), new Error("snapshot exited 1")] });
+  // Bad JSON on fresh pre-paste re-read refuses paste AND clears stale rows.
+  const broken = await mountDecisions({ files: [twoAsks(), "{bad json"] });
   startDraft(broken);
   await broken.flush();
   assert.deepEqual(broken.commands, []);
-  assert.match(broken.byId("decision-action-error")?.text ?? "", /snapshot exited 1/);
+  assert.deepEqual(broken.pastedLines, []);
+  assert.ok(broken.byId("decisions-error-banner"));
+  assert.match(broken.byId("decision-action-error")?.text ?? "", /Invalid JSON/);
+  broken.press("backspace");
+  assert.equal(broken.byId("decision-row-ask-1"), undefined, "stale rows cleared on pre-paste parse failure");
 });
 
 test("an editor that stops being drawn returns modeled keyboard focus to the popup", async () => {
   const app = await mountDecisions({
-    snapshots: [twoHolds(), makeSnapshot([makeRecord({ id: "hold-2", hold_set: "2026-11-11T02:00:00Z" })])],
+    files: [twoAsks(), makeChatAsksJson([makeAsk({ id: "ask-2", question: "Only second remains" })])],
   });
   app.press("1");
   app.byId("decision-opt-free").click({}, app.cx);
@@ -1272,26 +1171,26 @@ test("the popup runs the same clipboard, focus, and paste commands as the Board'
 });
 
 test("a draft's own focused editor does not block drafting it", async () => {
-  const app = await mountDecisions({ snapshot: twoHolds() });
+  const app = await mountDecisions({ file: twoAsks() });
   app.press("1");
   app.byId("decision-opt-free").click({}, app.cx);
   app.typeFreeText("my words");
   app.byId("decision-draft-submit").click({}, app.cx);
   await app.flush();
-  assert.deepEqual(app.pastedLines, ["[Board answer] hold-1: my words "]);
+  assert.deepEqual(app.pastedLines, ["[Chat answer] ask-1: my words "]);
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });
 
-test("a draft failure stays visible when its hold is replaced, on the list, and clears on the next draft", async () => {
-  const reheld = makeSnapshot([makeRecord({ id: "hold-1", hold_set: "2026-11-11T04:00:00Z" })]);
+test("a draft failure stays visible when its ask is replaced, on the list, and clears on the next draft", async () => {
+  const updated = makeChatAsksJson([makeAsk({ id: "ask-1", question: "Updated ask 1" })]);
   let app;
   let failed = false;
   app = await mountDecisions({
-    snapshots: [twoHolds(), twoHolds(), reheld, reheld],
+    files: [twoAsks(), twoAsks(), updated, updated],
     execHandler: async (_cmd, args) => {
       if (failed || !args.join(" ").includes('"$1" | pbcopy')) return undefined;
       failed = true;
-      app.press("r");
+      app.watches.at(-1).trigger(["/fictional/firstmate/state/chat-asks.json"]);
       await new Promise((r) => setImmediate(r));
       return { code: 1, stdout: "", stderr: "" };
     },
@@ -1300,27 +1199,25 @@ test("a draft failure stays visible when its hold is replaced, on the list, and 
   await app.flush();
   const shown = () => app.byId("decision-action-error")?.text;
   assert.ok(app.byId("decision-gone"));
-  assert.equal(shown(), "hold-1: Could not copy the reply draft");
+  assert.equal(shown(), "ask-1: Could not copy the reply draft");
   assert.deepEqual(app.closedOverlays, []);
   app.press("backspace");
   assert.ok(app.byId("decisions-list-view"));
-  assert.equal(shown(), "hold-1: Could not copy the reply draft");
+  assert.equal(shown(), "ask-1: Could not copy the reply draft");
   startDraft(app);
   assert.equal(shown(), undefined);
   await app.flush();
-  assert.deepEqual(app.pastedLines, ["[Board answer] hold-1: A (Inline cell editor) "]);
+  assert.deepEqual(app.pastedLines, ["[Chat answer] ask-1: A Inline cell editor "]);
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
 });
 
 test("keyboard navigation scrolls the cursor row into view and opens each detail at its top", async () => {
-  const ids = Array.from({ length: 12 }, (_, i) => `hold-${String(i + 1).padStart(2, "0")}`);
-  const app = await mountDecisions({
-    snapshot: makeSnapshot(ids.map((id, i) => makeRecord({ id, hold_set: `2026-11-11T01:${10 + i}:00Z` }))),
-  });
+  const asks = Array.from({ length: 12 }, (_, i) => makeAsk({ id: `ask-${String(i + 1).padStart(2, "0")}`, question: `Question ${i + 1}` }));
+  const app = await mountDecisions({ file: makeChatAsksJson(asks) });
   for (let i = 0; i < 11; i++) app.press("j");
   assert.equal(app.view.listScroll.calls.at(-1), 11);
   app.press("enter");
-  assert.equal(app.byId("detail-task-ids")?.text, "hold-12");
+  assert.equal(app.byId("detail-ask-id")?.text, "ask-12");
   assert.deepEqual(app.view.detailScroll.calls, [0]);
   app.press("3");
   assert.deepEqual(app.view.detailScroll.calls, [0, 0]);
@@ -1329,9 +1226,9 @@ test("keyboard navigation scrolls the cursor row into view and opens each detail
 });
 
 test("FmDecisions distinguishes an inserted draft whose clipboard cleanup failed from a draft that was never inserted", async () => {
-  const snap = makeSnapshot([makeRecord({ id: "hold-1" })]);
+  const file = makeChatAsksJson([makeAsk({ id: "ask-1" })]);
   const draft = async (execHandler) => {
-    const app = await mountDecisions({ snapshot: snap, execHandler });
+    const app = await mountDecisions({ file, execHandler });
     app.press("1");
     app.byId("decision-opt-A").click({}, app.cx);
     app.byId("decision-draft-submit").click({}, app.cx);

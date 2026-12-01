@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "title": "Captain's Call",
+  "title": "Chat Questions",
   "overlay": {
     "kind": "dialog",
     "width": 720,
@@ -8,12 +8,12 @@
   },
   "palette": [
     {
-      "title": "Captain's Call Decisions",
+      "title": "Firstmate Chat Questions",
       "command": "mod.open",
       "args": {
         "name": "fm-decisions"
       },
-      "words": "decisions holds captain call board"
+      "words": "decisions chat questions asks firstmate"
     }
   ]
 }

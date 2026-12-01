@@ -1,9 +1,8 @@
-// Pure state, projection, draft-formatting, and keyboard navigation logic for fm-decisions.
-// Mirrors fm-board's actionable-hold classification and parser locally; uses only the existing
-// fm-fleet-snapshot.v1 contract with no new storage or sync schema.
+// Pure state, chat-asks parsing, draft-formatting, and keyboard navigation logic for fm-decisions.
+// Reads only Firstmate's main-owned `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) contract —
+// no Board fleet snapshot, no captain-hold routing, and no new storage or sync schema.
 
 const CONTROL_AND_BREAKS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
-const RESOLUTION_HEADER = /^Resolution recorded by fm-(captain|decision)-hold\.$/;
 
 /** @param {unknown} raw */
 export function normalizeHome(raw) {
@@ -29,204 +28,135 @@ export function resolveHomeFromLayout(node) {
   return "";
 }
 
-/** @param {number} ms */
-export function koreaDate(ms) {
-  return new Date(ms + 9 * 3600 * 1000).toISOString().slice(0, 10);
-}
-
-/**
- * Formats how long a hold has waited from hold_set (UTC ISO or YYYY-MM-DD) or since date.
- * Returns "" when no valid timestamp exists (never invents an age or urgency).
- * @param {string | null | undefined} stamp
- * @param {number} now
- */
-export function waitAge(stamp, now) {
-  if (typeof stamp !== "string") return "";
-  const ms = Date.parse(stamp);
-  if (Number.isNaN(ms)) return "";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(stamp)) {
-    const days = Math.round((Date.parse(koreaDate(now)) - ms) / 86400000);
-    return days <= 0 ? "today" : `${days}d`;
-  }
-  const minutes = Math.max(0, Math.floor((now - ms) / 60000));
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ${minutes % 60}m`;
-  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
-}
-
-/** @param {any} record */
-export function holdGroupOf(record) {
-  const bucket = record?.hold_bucket;
-  if (bucket === "dated" || bucket === "aged") return "deferred";
-  if (bucket === "blocked" || record?.hold_kind === "external") return "waiting";
-  return "now";
-}
-
-/**
- * Parses the Board's explicit pipe-delimited hold format without guessing from free prose:
- * "[topic=<slug>] question | A: option | B: option | Recommended: A"
- * @param {string | null | undefined} text
- */
-export function parseDecision(text) {
-  if (!text) return null;
-  const tagged = /^\s*\[topic=([^\]\s]+)\]\s*/.exec(text);
-  const parts = text.slice(tagged?.[0].length ?? 0).split(/\s*\|\s*/);
-  const options = [];
-  let recommended = "";
-  for (const part of parts.slice(1)) {
-    const option = /^([A-Z])[:：]\s*(.+)$/.exec(part);
-    const rec = /^(?:권장|Recommended)[:：]\s*(.+)$/.exec(part);
-    if (option) options.push({ label: option[1], text: option[2] });
-    else if (rec) recommended = rec[1];
-  }
-  if (!tagged && !options.length) return null;
-  return { topic: tagged?.[1] ?? null, question: parts[0], options, recommended };
-}
-
-function baseName(path) {
-  return (typeof path === "string" ? path : "").split("/").filter(Boolean).pop() ?? "";
-}
-
-function projectOf(...paths) {
-  return paths.map(baseName).find((p) => p && p !== "-") ?? "";
-}
-
-function parsePriority(raw) {
-  return /^[0-4]$/.test(String(raw ?? "")) ? Number(raw) : null;
-}
-
-// Mirrors fm-board's column classification so the popup surfaces the exact same "Answer now" holds.
-function isActionableHold(record, task) {
-  if (!record?.structured) return false;
-  const state = task?.current_state?.state;
-  if (state === "failed" || state === "done" || record.state === "done") return false;
-  if (task?.hints?.pending_decision || task?.hints?.blocked_event) return false;
-  if (["blocked", "paused", "parked", "unknown", "working"].includes(state)) return false;
-  if (record.state !== "queued") return false;
-  if (record.hold_kind === "future") return false;
-  if (!record.hold_reason) return false;
-  return holdGroupOf(record) === "now";
-}
-
-function bodyLinesOf(record) {
-  return (record?.body_lines ?? []).map((l) => String(l ?? "").trim());
-}
-
-function holdReasonOf(record) {
-  return String(record?.hold_reason ?? "").trim();
-}
-
-// Identifies one hold of a task, not just the task: fm-captain-hold gives every re-hold a new
-// stamp, and an unstamped hold is told apart by how many resolutions the task already carries.
-function holdInstance(record) {
-  const lines = bodyLinesOf(record);
-  return JSON.stringify([
-    record.id,
-    record.hold_set ?? lines.filter((l) => RESOLUTION_HEADER.test(l)).length,
-    holdReasonOf(record),
-  ]);
-}
-
 function oneLine(text) {
   return text.replace(CONTROL_AND_BREAKS, " ").replace(/\s+/g, " ").trim();
 }
 
-/**
- * Projects live actionable captain holds from fm-fleet-snapshot.v1, ordered longest-waiting first
- * (matching the Board's waitingHolds order). Groups explicit `[topic=<slug>]` holds under one
- * stable identity while keeping all covered task IDs in backlog order. `stableKey` names the task
- * or topic; `holdKey` names this particular hold of it, so unsent form state and fresh-snapshot
- * revalidation never outlive the hold.
- * @param {any} snapshot
- * @param {number} [nowMs]
- */
-export function pendingDecisionsFromSnapshot(snapshot, nowMs = Date.now()) {
-  if (!snapshot || typeof snapshot !== "object") return [];
-  const tasks = new Map((snapshot.tasks ?? []).map((t) => [t.id, t]));
-  const rawRecords = (snapshot.backlog?.records ?? []).filter((r) => r?.structured);
-
-  const actionable = [];
-  for (let i = 0; i < rawRecords.length; i++) {
-    const record = rawRecords[i];
-    const task = tasks.get(record.id) ?? null;
-    if (!isActionableHold(record, task)) continue;
-    const holdReason = holdReasonOf(record);
-    const decision = parseDecision(record.hold_reason);
-    const heldSince = record.hold_set ?? record.since ?? null;
-    const parsedStamp = typeof heldSince === "string" ? Date.parse(heldSince) : NaN;
-    actionable.push({
-      id: record.id,
-      title: record.title ?? record.id,
-      project: projectOf(task?.project, record.repo),
-      priority: parsePriority(record.priority),
-      holdReason,
-      decision,
-      heldSince,
-      stampMs: Number.isNaN(parsedStamp) ? Infinity : parsedStamp,
-      backlogOrder: i,
-      instance: holdInstance(record),
-    });
-  }
-
-  // Group explicit topics together while keeping standalone holds as single-task items.
-  /** @type {Map<string, any[]>} */
-  const groups = new Map();
-  for (const entry of actionable) {
-    const key = entry.decision?.topic ? `topic:${entry.decision.topic}` : `task:${entry.id}`;
-    const list = groups.get(key);
-    if (list) list.push(entry);
-    else groups.set(key, [entry]);
-  }
-
-  const items = [];
-  for (const [stableKey, members] of groups.entries()) {
-    const leadDecision = (members.find((m) => m.decision?.options.length) ?? members[0]).decision;
-    const oldest = members.reduce((a, b) => (b.stampMs < a.stampMs ? b : a), members[0]);
-    const priorities = members.map((m) => m.priority).filter((p) => p !== null);
-    const priority = priorities.length ? Math.min(...priorities) : null;
-    const projects = [...new Set(members.map((m) => m.project).filter(Boolean))];
-    const first = members[0];
-    items.push({
-      stableKey,
-      holdKey: [stableKey, ...members.map((m) => m.instance).sort()].join("\n"),
-      topic: leadDecision?.topic ?? null,
-      taskIds: members.map((m) => m.id),
-      title: leadDecision?.topic ? (leadDecision.question || first.title) : first.title,
-      members: members.map(({ id, title, holdReason }) => ({ id, title, holdReason })),
-      project: projects[0] ?? "",
-      projects,
-      priority,
-      heldSince: oldest.heldSince,
-      waitAge: waitAge(oldest.heldSince, nowMs),
-      holdReason: first.holdReason,
-      holdReasons: [...new Set(members.map((m) => m.holdReason))].map((text) => ({
-        text,
-        taskIds: members.filter((m) => m.holdReason === text).map((m) => m.id),
-      })),
-      decision: leadDecision,
-      stampMs: oldest.stampMs,
-      backlogOrder: first.backlogOrder,
-    });
-  }
-
-  items.sort((a, b) => a.stampMs - b.stampMs || a.backlogOrder - b.backlogOrder);
-  return items;
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
- * Formats a safe single-line `[Board answer]` draft for Firstmate's terminal input using stable
- * task IDs (never display numbers). Newlines and control characters are collapsed to spaces so
- * pasting can never press Enter.
- * @param {string[]} taskIds
- * @param {{ choice: string, options?: { label: string, text: string }[], freeText?: string }} input
+ * Parses `<home>/state/chat-asks.json` (`fm-chat-asks.v1`), preserving exact file order.
+ * Missing or blank file is treated as an empty waiting list (not an error); malformed JSON,
+ * unknown schema, or invalid ask entries return `{ ok: false, error }` so callers clear stale rows.
+ * @param {string | null | undefined} raw
  */
-export function formatAnswerDraft(taskIds, { choice, options = [], freeText = "" }) {
-  const ids = Array.isArray(taskIds) ? taskIds.filter(Boolean) : [];
-  if (!ids.length) return { ok: false, error: "No task identity available for this hold" };
+export function parseChatAsks(raw) {
+  if (raw === null || raw === undefined) {
+    return { ok: true, asks: [], updated: "" };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, error: "Could not read state/chat-asks.json as text" };
+  }
+  if (!raw.trim()) {
+    return { ok: true, asks: [], updated: "" };
+  }
+
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    return { ok: false, error: `Invalid JSON in state/chat-asks.json: ${e instanceof Error ? e.message : String(e)}` };
+  }
+
+  if (!isPlainObject(data)) {
+    return { ok: false, error: "Expected a JSON object in state/chat-asks.json" };
+  }
+  if (data.schema !== "fm-chat-asks.v1") {
+    return { ok: false, error: `Unknown chat-asks schema ${data.schema ?? "(none)"}` };
+  }
+  if (!Array.isArray(data.asks)) {
+    return { ok: false, error: "Expected an asks array in state/chat-asks.json" };
+  }
+  if (data.updated !== undefined && data.updated !== null && typeof data.updated !== "string") {
+    return { ok: false, error: "Expected updated to be a string in state/chat-asks.json" };
+  }
+  const updated = typeof data.updated === "string" ? data.updated.trim() : "";
+
+  const asks = [];
+  const seenIds = new Set();
+  for (let i = 0; i < data.asks.length; i++) {
+    const entry = data.asks[i];
+    if (!isPlainObject(entry)) {
+      return { ok: false, error: `Ask #${i + 1} in state/chat-asks.json is not an object` };
+    }
+    if (typeof entry.id !== "string" || !entry.id.trim() || CONTROL_AND_BREAKS.test(entry.id)) {
+      return { ok: false, error: `Ask #${i + 1} in state/chat-asks.json has an invalid id` };
+    }
+    const id = entry.id.trim();
+    if (seenIds.has(id)) {
+      return { ok: false, error: `Duplicate ask id "${id}" in state/chat-asks.json` };
+    }
+    seenIds.add(id);
+
+    if (typeof entry.question !== "string" || !entry.question.trim()) {
+      return { ok: false, error: `Ask "${id}" in state/chat-asks.json is missing a question` };
+    }
+    const question = entry.question.trim();
+
+    if (entry.detail !== undefined && entry.detail !== null && typeof entry.detail !== "string") {
+      return { ok: false, error: `Ask "${id}" in state/chat-asks.json has a non-string detail` };
+    }
+    const detail = typeof entry.detail === "string" ? entry.detail.trim() : "";
+
+    if (entry.recommended !== undefined && entry.recommended !== null && typeof entry.recommended !== "string") {
+      return { ok: false, error: `Ask "${id}" in state/chat-asks.json has a non-string recommended option` };
+    }
+    const recommended = typeof entry.recommended === "string" ? entry.recommended.trim() : "";
+
+    if (entry.options !== undefined && entry.options !== null && !Array.isArray(entry.options)) {
+      return { ok: false, error: `Ask "${id}" in state/chat-asks.json has a non-array options field` };
+    }
+    const rawOptions = entry.options ?? [];
+    const options = [];
+    const seenKeys = new Set();
+    for (let j = 0; j < rawOptions.length; j++) {
+      const opt = rawOptions[j];
+      if (!isPlainObject(opt)) {
+        return { ok: false, error: `Option #${j + 1} of ask "${id}" is not an object` };
+      }
+      if (typeof opt.key !== "string" || !opt.key.trim() || CONTROL_AND_BREAKS.test(opt.key)) {
+        return { ok: false, error: `Option #${j + 1} of ask "${id}" has an invalid key` };
+      }
+      if (typeof opt.label !== "string" || !opt.label.trim()) {
+        return { ok: false, error: `Option "${opt.key.trim()}" of ask "${id}" is missing a label` };
+      }
+      const key = opt.key.trim();
+      if (seenKeys.has(key)) {
+        return { ok: false, error: `Duplicate option key "${key}" on ask "${id}"` };
+      }
+      seenKeys.add(key);
+      options.push({ key, label: opt.label.trim() });
+    }
+
+    asks.push({
+      id,
+      askKey: JSON.stringify([id, question, detail, options]),
+      question,
+      detail,
+      options,
+      recommended,
+    });
+  }
+
+  return { ok: true, asks, updated };
+}
+
+/**
+ * Formats a safe single-line `[Chat answer]` draft for Firstmate's terminal input using the ask's
+ * stable ID (never display numbers). Preset replies use `<key> <label>`; free-text replies use the
+ * reply text directly without inventing an option key. Newlines and control characters are
+ * collapsed to spaces so pasting can never press Enter.
+ * @param {string} askId
+ * @param {{ choice: string, options?: { key: string, label: string }[], freeText?: string }} input
+ */
+export function formatChatAnswerDraft(askId, { choice, options = [], freeText = "" }) {
+  const id = typeof askId === "string" ? oneLine(askId) : "";
+  if (!id) return { ok: false, error: "No question identity available" };
   const draft = (replyText) => ({
     ok: true,
-    terminalLine: `${`[Board answer] ${ids.join(", ")}: ${replyText}`.replace(CONTROL_AND_BREAKS, " ").trim()} `,
+    terminalLine: `${`[Chat answer] ${id}: ${replyText}`.replace(CONTROL_AND_BREAKS, " ").trim()} `,
   });
 
   if (choice === "free") {
@@ -235,9 +165,9 @@ export function formatAnswerDraft(taskIds, { choice, options = [], freeText = ""
     return draft(trimmed);
   }
 
-  const opt = options.find((o) => o.label === choice);
+  const opt = options.find((o) => o.key === choice);
   if (!opt) return { ok: false, error: "Choose an option or write a reply" };
-  return draft(`${opt.label} (${opt.text})`);
+  return draft(`${opt.key} ${opt.label}`);
 }
 
 /**
@@ -245,7 +175,7 @@ export function formatAnswerDraft(taskIds, { choice, options = [], freeText = ""
  * Numbers 1-9 are navigation shortcuts only and are disabled whenever the free-text editor holds focus.
  * @param {{ view: "list" | "detail", cursorKey: string | null, selectedKey: string | null }} state
  * @param {{ key?: string, modifiers?: { control?: boolean, platform?: boolean, alt?: boolean, shift?: boolean } }} event
- * @param {{ holdKey: string }[]} items
+ * @param {{ askKey: string }[]} items
  * @param {{ editorFocused: boolean }} opts
  */
 export function handlePopupKey(state, event, items, { editorFocused }) {
@@ -258,26 +188,26 @@ export function handlePopupKey(state, event, items, { editorFocused }) {
   if (!mod.shift && /^[1-9]$/.test(key)) {
     const target = items[Number(key) - 1];
     if (!target) return { action: "noop" };
-    return { action: "open-detail", key: target.holdKey };
+    return { action: "open-detail", key: target.askKey };
   }
 
   if (state.view === "list") {
     if (key === "j" || key === "down") {
       if (!items.length) return { action: "noop" };
-      const idx = items.findIndex((x) => x.holdKey === state.cursorKey);
+      const idx = items.findIndex((x) => x.askKey === state.cursorKey);
       const nextIdx = idx < 0 ? 0 : Math.min(items.length - 1, idx + 1);
-      return { action: "move-cursor", key: items[nextIdx].holdKey };
+      return { action: "move-cursor", key: items[nextIdx].askKey };
     }
     if (key === "k" || key === "up") {
       if (!items.length) return { action: "noop" };
-      const idx = items.findIndex((x) => x.holdKey === state.cursorKey);
+      const idx = items.findIndex((x) => x.askKey === state.cursorKey);
       const nextIdx = idx < 0 ? items.length - 1 : Math.max(0, idx - 1);
-      return { action: "move-cursor", key: items[nextIdx].holdKey };
+      return { action: "move-cursor", key: items[nextIdx].askKey };
     }
     if (key === "enter") {
       if (!items.length) return { action: "noop" };
-      const target = items.find((x) => x.holdKey === state.cursorKey) ?? items[0];
-      return { action: "open-detail", key: target.holdKey };
+      const target = items.find((x) => x.askKey === state.cursorKey) ?? items[0];
+      return { action: "open-detail", key: target.askKey };
     }
     if (key === "r" && !mod.shift) return { action: "refresh" };
     return { action: "pass" };

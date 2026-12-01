@@ -1,6 +1,6 @@
 # Firstmate for Herdr
 
-A Herdr layout with a Firstmate task board, independent Captain's Call decision popup (`fm-decisions`), read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
+A Herdr layout with a Firstmate task board, independent chat-questions decision popup (`fm-decisions`), read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
 Requires Herdr 0.1.18 or later (for terminal `link_handlers`).
 It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools.
 The optional Projects remote lookup and the tests also need Python 3.
@@ -29,9 +29,9 @@ To add it using Herdr's sharing steps:
 
 The Board is reached through the separate leader-key mod (herdr-leader-keys): `Ctrl+Space` then `b` runs `layout.select` to show the Board panel and then the Board's key command `fm-board.focus`. The leader keeps every terminal key, including `Ctrl+B`, free for the terminal.
 
-### Captain's Call decision popup (`fm-decisions`)
+### Chat questions decision popup (`fm-decisions`)
 
-`fm-decisions` is an independent List-first dialog overlay for the Board's pending actionable captain holds (`Answer now`). It adds a **Captain's Call Decisions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`).
+`fm-decisions` is an independent List-first dialog overlay for questions Main Firstmate is currently waiting on in chat, read from `<home>/state/chat-asks.json` (`fm-chat-asks.v1`). It does not show Board captain holds or the broader Waiting on you list. It adds a **Firstmate Chat Questions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`).
 
 Installing the mod binds no key. To open it with `Cmd+K`, first check that your Herdr home's `keys.json` has no `cmd-k` entry in any section (Herdr 0.1.18's macOS defaults have none), then add this one entry to its `global` section yourself, without removing anything:
 
@@ -41,12 +41,13 @@ Installing the mod binds no key. To open it with `Cmd+K`, first check that your 
 
 Pressing `Cmd+K` again closes the popup.
 
-- Opens to a numbered list showing each pending hold's project and any available priority or wait age from the existing snapshot (never inventing unavailable context or urgency). The detail page shows the complete hold reason, and for a topic each distinct reason with its tasks.
-- `1`–`9` (outside the free-text editor), `j`/`k` or `Down`/`Up` + `Enter`, or clicking a row opens its detail page; `Backspace` / `Left` (outside the editor) or `← Decision inbox` returns to the list; `r` refreshes; `Esc` or `×` closes the dialog.
-- Numbers are navigation only: drafting a preset option or multiline free-text reply routes strictly by stable task identity (`[Board answer] <task-ids>: ... `) via a popup-local mirror of the Board's clipboard-preserving paste path into the verified live Firstmate terminal input without pressing Enter or merging PRs.
+- Opens to a numbered list preserving exact `state/chat-asks.json` file order and rendering each question's text, optional detail, options, and optional recommended option. A missing or empty file shows `No question is waiting in chat`; invalid JSON or an unknown schema shows an error banner with no stale rows.
+- `1`–`9` (outside the free-text editor), `j`/`k` or `Down`/`Up` + `Enter`, or clicking a row opens its detail page; `Backspace` / `Left` (outside the editor) or `← Chat questions` returns to the list; `r` refreshes; `Esc` or `×` closes the dialog.
+- Numbers are navigation only: drafting a preset option (`[Chat answer] <id>: <key> <option label> `) or multiline free-text reply (`[Chat answer] <id>: <free text> `) routes strictly by the ask's `id` via a popup-local mirror of the Board's clipboard-preserving paste path into the verified live Firstmate terminal input without pressing Enter or merging PRs.
 - A successful draft places the unsent reply into Firstmate's input, closes the popup, and leaves focus in Firstmate's input. The draft stays unsent until you submit it in Firstmate (and pasting only appends to Firstmate's input, so edit or clear a draft there).
-- Adds no new storage or sync contract: unsent form choices live only while the popup is open, and reopening the popup before Firstmate records the answer still lists the hold with no drafted status. A re-held or reworded hold, or a topic whose tasks changed, opens as a fresh decision without any earlier unsent choice or text.
-- Before pasting, the popup reads a fresh snapshot and refuses when the hold was re-held, reworded, changed topic membership, or is no longer pending, when a reply is being edited or was changed after drafting began, or when the popup does not hold the keyboard. A failure — including a failed clipboard restore after pasting — keeps the popup open with an error banner visible in every view until the next draft.
+- Adds no new storage or sync contract: unsent form choices live only while the popup is open, and reopening the popup before Firstmate records the answer still lists the question with no drafted status. A question whose text or options changed opens as a fresh decision without any earlier unsent choice or text.
+- Home resolution checks `props().home`, then the active layout's `fm-board` block `home` prop, then a blank public-safe `DEFAULT_HOME` constant in `mods/fm-decisions/main.js` that can be set locally when porting.
+- Before pasting, the popup re-reads `state/chat-asks.json` and refuses when the question went away or changed, when the file is invalid, when a reply is being edited or was changed after drafting began, when the popup loses keyboard focus before `agent.focus`, or when target terminal or clipboard checks fail. A failure — including a failed clipboard restore after pasting — keeps the popup open with an error banner visible in every view until the next draft.
 - `Esc`, `×`, and navigation wait while a draft is being pasted and the clipboard restored. Clicking beside the popup, `Cmd+K`, or quitting can still close it then, which may leave the draft on the clipboard.
 
 ### Board focus and look

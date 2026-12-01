@@ -253,9 +253,39 @@ test("Finding 4: FolderViewer runs one git status per refresh and uses v_virtual
   assert.equal(vfList.count, 40);
   assert.equal(filesTree.filter((x) => x.id?.startsWith("vf-item-")).length, 4, "Files only builds visible virtual rows");
   const filesLabel = filesTree.find((x) => x.id === "vt-files");
-  assert.equal(filesLabel?.text, "Files", "viewer header labels the view Files");
-  assert.equal(filesLabel.click, null, "the Files label is not a tab switcher");
+  assert.equal(filesLabel, undefined, "viewer header omits the static Files pill");
+  const closeBtn = filesTree.find((x) => x.id === "vt-close");
+  assert.equal(closeBtn?.text, "✕", "viewer header keeps the close control");
+  assert.equal(typeof closeBtn?.click, "function", "close control remains clickable");
   assert.ok(!filesTree.some((x) => x.id === "vt-changes" || /Changes/.test(x.text)), "viewer has no Changes tab");
+
+  const sources = [
+    { path: "/repo", label: "local copy", title: "repo · local copy" },
+    { path: "/worktrees/task-1", label: "task-1", title: "repo · task-1" },
+  ];
+  const headerTexts = (node) => {
+    const out = [];
+    const walk = (n) => {
+      if (n === null || n === undefined) return;
+      if (typeof n !== "object") { out.push(String(n)); return; }
+      for (const k of n.node.kids) walk(k);
+    };
+    walk(node.node.kids[0]);
+    return out;
+  };
+  const projectRaw = v.view.render(v.theme, (px) => px, sources);
+  const projectHeader = headerTexts(projectRaw);
+  assert.deepEqual(projectHeader, ["repo", "✕", "/repo", "local copy", "task-1"],
+    "project viewer header keeps title, close control, path, and source chips without Files pill");
+  assert.equal(drawn(projectRaw).some((x) => x.id === "vs-local copy"), true);
+  assert.equal(drawn(projectRaw).some((x) => x.id === "vs-task-1"), true);
+
+  v.view.target("/worktrees/task-1", "repo · task-1", v.cx);
+  await v.settle();
+  const cardRaw = v.view.render(v.theme, (px) => px, sources);
+  assert.deepEqual(headerTexts(cardRaw), ["repo · task-1", "✕", "/worktrees/task-1", "local copy", "task-1"],
+    "card entry into shared viewer header keeps title, close control, path, and source chips without Files pill");
+  assert.equal(drawn(cardRaw).some((x) => x.id === "vt-files"), false, "card viewer header also omits vt-files");
 });
 
 test("Finding 6: slow file reads never overwrite newer previews", async () => {

@@ -17,7 +17,7 @@ To add it using Herdr's sharing steps:
 
 ## Keyboard shortcuts
 
-`fm-board` sets `"focusable": true` in `mod.json` and accepts `focus` (`fm-board.focus`, or `pane.go` onto the visible Board panel) and `search` (`fm-board.search`) via `nextCommand()`:
+`fm-board` sets `"focusable": true` in `mod.json` and accepts the `focus` command (`fm-board.focus`, or `pane.go` onto the visible Board panel) to move keyboard focus onto the Board and the `search` command (`fm-board.search`) to focus `Search tasks`:
 
 - `j` / `k` or `Down` / `Up`: in Kanban, move selection up and down within the current column and stop at its ends (in Chains and Focus mode, move across drawn cards / decision cards)
 - `h` / `l` or `Left` / `Right`: in Kanban, move selection to the previous / next non-empty expanded column at the same row (or its last card when shorter), skipping collapsed and empty columns
@@ -41,6 +41,7 @@ The Board is reached through the separate leader-key mod (herdr-leader-keys): `C
   ]
 }
 ```
+
 When the Board or one of its inputs holds keyboard focus, `fm-board` outlines its full perimeter with a 1px `accent` border (radius `10`, matching the terminal pane over the unfocused `border` outline with no layout shift). The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
 
 The board uses the Ledger look it shares with the separate PR viewer mod: hairline-ruled headings, columns split by hairlines, a status-colored bar on each card's left edge, and Geist Mono for counts and ids.

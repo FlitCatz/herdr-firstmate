@@ -187,7 +187,7 @@ function formatHcError(err) {
 }
 
 /**
- * Inspects the result of `hc send --if idle --json -- <terminal> <text>`.
+ * Inspects the result of `hc send --json -- <terminal> <text>`.
  * Non-zero exits, structured errors, skipped/refused flags, missing delivery turn, or `started === false`
  * all return `{ ok: false, error }` so the popup preserves the reply and never auto-retries.
  * @param {{ code?: number, stdout?: string, stderr?: string } | null | undefined} result

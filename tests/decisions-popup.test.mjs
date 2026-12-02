@@ -376,7 +376,13 @@ async function mountDecisions({
       const addr = args.at(-1);
       return {
         code: 0,
-        stdout: JSON.stringify({ address: addr, state: "live", pid: 4000, foreground: { pid: 4242 } }),
+        stdout: JSON.stringify({
+          address: addr,
+          state: "live",
+          pid: 4000,
+          foreground: { pid: 4242 },
+          status: { app: "claude-code", state: "done" },
+        }),
         stderr: "",
       };
     }
@@ -813,7 +819,7 @@ test("FmDecisions routes by stable ask ID across reorder via guarded hc send wit
     {
       target: "t-firstmate",
       text: "[Chat answer] ask-merge-review: A Approve merge",
-      args: ["send", "--if", "idle", "--json", "--", "t-firstmate", "[Chat answer] ask-merge-review: A Approve merge"],
+      args: ["send", "--json", "--", "t-firstmate", "[Chat answer] ask-merge-review: A Approve merge"],
     },
   ]);
 
@@ -826,7 +832,7 @@ test("FmDecisions routes by stable ask ID across reorder via guarded hc send wit
       ["/usr/bin/env", `FM_HOME=${home}`, `${home}/bin/fm-inbox.sh`, "ready"],
       ["hc", "ls", "--json"],
       ["hc", "get", "--json", "--", "t-firstmate"],
-      ["hc", "send", "--if", "idle", "--json", "--", "t-firstmate", "[Chat answer] ask-merge-review: A Approve merge"],
+      ["hc", "send", "--json", "--", "t-firstmate", "[Chat answer] ask-merge-review: A Approve merge"],
     ],
   );
   assert.equal(
@@ -866,7 +872,7 @@ test("FmDecisions verifies the live lock holder via PID/ancestry only and refuse
           stdout: JSON.stringify(
             addr === "t-decoy"
               ? { address: "t-decoy", state: "live", pid: 9000, foreground: { pid: 9001 } }
-              : { address: "t-real", state: "live", pid: 4000, foreground: { pid: 4999 } },
+              : { address: "t-real", state: "live", pid: 4000, foreground: { pid: 4999 }, status: { app: "claude-code", state: "idle" } },
           ),
           stderr: "",
         };
@@ -939,6 +945,45 @@ test("FmDecisions verifies the live lock holder via PID/ancestry only and refuse
   assert.deepEqual(ambiguous.sentMessages, []);
   assert.deepEqual(ambiguous.closedOverlays, []);
   assert.match(ambiguous.byId("decision-action-error")?.text ?? "", /Multiple live terminals matched the Firstmate session; nothing was sent/);
+});
+
+test("FmDecisions sends only when the verified Firstmate terminal reports idle or done", async () => {
+  const file = makeChatAsksJson([makeAsk({ id: "ask-status" })]);
+  const withStatus = (status) => async (cmd, args) => {
+    if (cmd === "hc" && args[0] === "get") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ address: args.at(-1), state: "live", pid: 4000, foreground: { pid: 4242 }, ...(status === undefined ? {} : { status }) }),
+        stderr: "",
+      };
+    }
+    return undefined;
+  };
+
+  for (const state of ["done", "idle"]) {
+    const app = await mountDecisions({ file, execHandler: withStatus({ app: "claude-code", state }) });
+    startSend(app);
+    await app.flush();
+    assert.deepEqual(app.sentMessages.map((m) => m.args), [["send", "--json", "--", "t-firstmate", "[Chat answer] ask-status: A Inline cell editor"]], state);
+    assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"], state);
+  }
+
+  const refused = [
+    ["working", { app: "claude-code", state: "working" }, /Firstmate chat is working, not idle or done; nothing was sent/],
+    ["blocked", { app: "claude-code", state: "blocked" }, /Firstmate chat is blocked, not idle or done; nothing was sent/],
+    ["error", { app: "claude-code", state: "error" }, /Firstmate chat is error, not idle or done; nothing was sent/],
+    ["missing status", undefined, /Firstmate chat is unknown, not idle or done; nothing was sent/],
+    ["no agent state", { app: "claude-code" }, /Firstmate chat is unknown, not idle or done; nothing was sent/],
+  ];
+  for (const [label, status, pattern] of refused) {
+    const app = await mountDecisions({ file, execHandler: withStatus(status) });
+    startSend(app);
+    await app.flush();
+    assert.deepEqual(app.sentMessages, [], label);
+    assert.equal(app.execCalls.some(({ cmd, args }) => cmd === "hc" && args[0] === "send"), false, label);
+    assert.deepEqual(app.closedOverlays, [], label);
+    assert.match(app.byId("decision-action-error")?.text ?? "", pattern, label);
+  }
 });
 
 test("FmDecisions surfaces refused, skipped, failed, and uncertain hc send results without retrying and preserves the reply", async () => {
@@ -1042,7 +1087,7 @@ test("FmDecisions handles multiline free text and flag-like text as literal hc s
     {
       target: "t-firstmate",
       text: "[Chat answer] ask-2: --force keep the pilot flag Line 2: revisit after 2 days",
-      args: ["send", "--if", "idle", "--json", "--", "t-firstmate", "[Chat answer] ask-2: --force keep the pilot flag Line 2: revisit after 2 days"],
+      args: ["send", "--json", "--", "t-firstmate", "[Chat answer] ask-2: --force keep the pilot flag Line 2: revisit after 2 days"],
     },
   ]);
   assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);

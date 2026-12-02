@@ -2,9 +2,9 @@
 // Opened via `mod.open:fm-decisions` (optional Cmd+K or Command Palette). Reads only the main-owned
 // `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) file — not captain holds or Board snapshots.
 // Submits the formatted single-line `[Chat answer] <id>: ...` reply directly via guarded
-// `hc send --if idle --json -- <terminal> <text>` (no `--force`, no clipboard, no `terminal.paste`)
+// `hc send --json -- <terminal> <text>` (no `--force`, no clipboard, no `terminal.paste`)
 // to the single unambiguous live Firstmate terminal verified from the configured home's session lock
-// holder. Submitting a reply does not itself resolve an ask or merge PRs, and adds no new storage,
+// holder, only while that terminal's own agent status is `idle` or `done`. Submitting a reply does not itself resolve an ask or merge PRs, and adds no new storage,
 // shared Board command, or sync contract.
 import { View, div } from "gpui-kit";
 import { ScrollHandle, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
@@ -38,6 +38,13 @@ const REFRESH_TIMEOUT_MS = 15000;
 const SUBMIT_NEWLINE_MAX_GAP_MS = 100;
 const DETAIL_FIRST_CHOICE_INDEX = 2;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
+const SENDABLE_AGENT_STATES = new Set(["idle", "done"]);
+
+function readyTerminal({ address, agentState }) {
+  if (SENDABLE_AGENT_STATES.has(agentState)) return { ok: true, terminal: address };
+  const shown = typeof agentState === "string" && agentState.trim() ? agentState.trim() : "unknown";
+  return { ok: false, error: `Firstmate chat is ${shown}, not idle or done; nothing was sent.` };
+}
 
 function koreaDateTime(iso) {
   const ms = ISO_TIMESTAMP.test(iso) ? Date.parse(iso) : NaN;
@@ -421,12 +428,13 @@ export default class FmDecisions extends View {
         if (detail.code !== 0) continue;
         const terminal = JSON.parse(detail.stdout);
         if (terminal.state !== "live") continue;
+        const entry = { address, pid: terminal.pid, agentState: terminal.status?.state };
         if (terminal.foreground?.pid === holder || terminal.pid === holder) {
-          directMatches.push(address);
+          directMatches.push(entry);
         }
-        live.push({ address, pid: terminal.pid });
+        live.push(entry);
       }
-      if (directMatches.length === 1) return { ok: true, terminal: directMatches[0] };
+      if (directMatches.length === 1) return readyTerminal(directMatches[0]);
       if (directMatches.length > 1) {
         return { ok: false, error: "Multiple live terminals matched the Firstmate session; nothing was sent." };
       }
@@ -438,7 +446,7 @@ export default class FmDecisions extends View {
         if (parent.code !== 0 || !/^\d+$/.test(parent.stdout.trim())) break;
         pid = Number(parent.stdout.trim());
         const matches = live.filter((x) => x.pid === pid);
-        if (matches.length === 1) return { ok: true, terminal: matches[0].address };
+        if (matches.length === 1) return readyTerminal(matches[0]);
         if (matches.length > 1) {
           return { ok: false, error: "Multiple live terminals matched the Firstmate session; nothing was sent." };
         }
@@ -497,7 +505,7 @@ export default class FmDecisions extends View {
           this.applyLoadError(e);
         }
         assertSafe();
-        const result = await exec("hc", ["send", "--if", "idle", "--json", "--", target.terminal, formatted.terminalLine]);
+        const result = await exec("hc", ["send", "--json", "--", target.terminal, formatted.terminalLine]);
         if (this.closed) return;
         const parsed = parseHcSendResult(result);
         if (!parsed.ok) throw new Error(parsed.error);
@@ -1298,7 +1306,7 @@ export default class FmDecisions extends View {
               .font_family(DATA_FONT)
               .text_size(10.5)
               .text_color(t.dim)
-              .child(`Sends [Chat answer] for ${item.id} to Firstmate chat (when idle) · never merges`),
+              .child(`Sends [Chat answer] for ${item.id} to Firstmate chat (when idle or done) · never merges`),
           )
           .child(
             div()

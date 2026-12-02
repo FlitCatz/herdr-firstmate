@@ -1,6 +1,6 @@
-// Pure state, chat-asks parsing, draft-formatting, and keyboard navigation logic for fm-decisions.
-// Reads only Firstmate's main-owned `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) contract —
-// no Board fleet snapshot, no captain-hold routing, and no new storage or sync schema.
+// Pure state, chat-asks parsing, answer-formatting, hc send result parsing, and keyboard navigation logic
+// for fm-decisions. Reads only Firstmate's main-owned `<home>/state/chat-asks.json` (`fm-chat-asks.v1`)
+// contract — no Board fleet snapshot, no captain-hold routing, and no new storage or sync schema.
 
 const CONTROL_OR_BREAK = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const CONTROL_AND_BREAKS = new RegExp(`${CONTROL_OR_BREAK.source}+`, "g");
@@ -140,30 +140,98 @@ export function parseChatAsks(raw) {
 }
 
 /**
- * Formats a safe single-line `[Chat answer]` draft for Firstmate's terminal input using the ask's
- * stable ID (never display numbers). Preset replies use `<key> <label>`; free-text replies use the
- * reply text directly without inventing an option key. Newlines and control characters are
- * collapsed to spaces so pasting can never press Enter.
+ * Formats a single-line `[Chat answer]` reply for `hc send` using the ask's stable ID (never
+ * display numbers). Preset replies use `<key> <label>`; free-text replies use the reply text
+ * directly without inventing an option key. Newlines and control characters are collapsed to
+ * single spaces so the submitted line stays cleanly on one line.
  * @param {string} askId
  * @param {{ free: boolean, choice: string, options?: { key: string, label: string }[], freeText?: string }} input
  */
-export function formatChatAnswerDraft(askId, { free, choice, options = [], freeText = "" }) {
+export function formatChatAnswer(askId, { free, choice, options = [], freeText = "" }) {
   const id = typeof askId === "string" ? oneLine(askId) : "";
   if (!id) return { ok: false, error: "No question identity available" };
-  const draft = (replyText) => ({
+  const answer = (replyText) => ({
     ok: true,
-    terminalLine: `${`[Chat answer] ${id}: ${replyText}`.replace(CONTROL_AND_BREAKS, " ").trim()} `,
+    terminalLine: `[Chat answer] ${id}: ${replyText}`.replace(CONTROL_AND_BREAKS, " ").trim(),
   });
 
   if (free) {
     const trimmed = String(freeText ?? "").trim();
-    if (!oneLine(trimmed)) return { ok: false, error: "Write a reply before drafting" };
-    return draft(trimmed);
+    if (!oneLine(trimmed)) return { ok: false, error: "Write a reply before sending" };
+    return answer(trimmed);
   }
 
   const opt = options.find((o) => o.key === choice);
   if (!opt) return { ok: false, error: "Choose an option or write a reply" };
-  return draft(`${opt.key} ${opt.label}`);
+  return answer(`${opt.key} ${opt.label}`);
+}
+
+function parseJsonObject(text) {
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatHcError(err) {
+  if (typeof err === "string" && err.trim()) return err.trim();
+  if (!isPlainObject(err)) return "";
+  const msg = typeof err.message === "string" ? err.message.trim() : "";
+  const hint = typeof err.hint === "string" ? err.hint.trim() : "";
+  const kind = typeof err.kind === "string" ? err.kind.trim() : "";
+  if (msg && hint && !msg.includes(hint)) return `${msg} (${hint})`;
+  return msg || hint || kind;
+}
+
+/**
+ * Inspects the result of `hc send --if idle --json -- <terminal> <text>`.
+ * Non-zero exits, structured errors, skipped/refused flags, missing delivery turn, or `started === false`
+ * all return `{ ok: false, error }` so the popup preserves the reply and never auto-retries.
+ * @param {{ code?: number, stdout?: string, stderr?: string } | null | undefined} result
+ */
+export function parseHcSendResult(result) {
+  const code = result?.code;
+  const stdout = typeof result?.stdout === "string" ? result.stdout.trim() : "";
+  const stderr = typeof result?.stderr === "string" ? result.stderr.trim() : "";
+
+  if (code !== 0) {
+    const errDoc = parseJsonObject(stderr) ?? parseJsonObject(stdout);
+    const structured = formatHcError(errDoc?.error);
+    if (structured) return { ok: false, error: structured };
+    const fallback = stderr || stdout || (Number.isInteger(code) ? `hc send failed (exit ${code})` : "hc send failed");
+    return { ok: false, error: fallback };
+  }
+
+  const data = parseJsonObject(stdout);
+  if (!data) {
+    return { ok: false, error: "hc send returned an unexpected response; check Firstmate chat before retrying." };
+  }
+  if (data.error) {
+    return {
+      ok: false,
+      error: formatHcError(data.error) || "hc send reported an error; check Firstmate chat before retrying.",
+    };
+  }
+  if (data.skipped === true || data.refused === true || data.sent === false || data.ok === false) {
+    const reason =
+      (typeof data.reason === "string" && data.reason.trim()) ||
+      (typeof data.message === "string" && data.message.trim()) ||
+      "hc send skipped or refused delivery; nothing was sent.";
+    return { ok: false, error: reason };
+  }
+  if (!Number.isSafeInteger(data.turn) || data.turn < 0) {
+    return { ok: false, error: "hc send did not confirm delivery; check Firstmate chat before retrying." };
+  }
+  if (data.started === false) {
+    return {
+      ok: false,
+      error: "Reply was sent to Firstmate, but it did not start working; check Firstmate chat before retrying.",
+    };
+  }
+  return { ok: true, turn: data.turn, status: typeof data.status === "string" ? data.status : null };
 }
 
 const SHIFT_OPTION_LETTERS = new Set(["r", "j", "k"]);
@@ -172,8 +240,8 @@ const SHIFT_OPTION_LETTERS = new Set(["r", "j", "k"]);
  * Keyboard navigation state transitions for the List-first popup.
  * Numbers 1-9 are navigation shortcuts only and are disabled whenever the free-text editor holds focus.
  * In detail view outside the editor, plain letters choose displayed options except R/J/K, which need
- * Shift because plain r refreshes and plain j/k move; Enter drafts without sending and ignores held
- * key repeats (`is_held`).
+ * Shift because plain r refreshes and plain j/k move; Enter sends the reply and ignores held key
+ * repeats (`is_held`).
  * @param {{ view: "list" | "detail", cursorKey: string | null, selectedKey: string | null }} state
  * @param {{ key?: string, is_held?: boolean, modifiers?: { control?: boolean, platform?: boolean, alt?: boolean, shift?: boolean } }} event
  * @param {{ askKey: string, options: { key: string, label: string }[] }[]} items

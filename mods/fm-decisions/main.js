@@ -1,30 +1,30 @@
 // Independent List-first decision popup for questions Firstmate is currently waiting on in chat.
 // Opened via `mod.open:fm-decisions` (optional Cmd+K or Command Palette). Reads only the main-owned
 // `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) file — not captain holds or Board snapshots.
-// Mirrors fm-board's existing clipboard-preserving draft-paste path locally because Herdr isolates
-// each mod directory (`resolves outside the application directory`). Drafts an unsent single-line
-// `[Chat answer] <id>: ... ` reply without pressing Enter or merging PRs, closes onto Firstmate
-// input on success, and adds no new storage, shared Board command, or sync contract.
+// Submits the formatted single-line `[Chat answer] <id>: ...` reply directly via guarded
+// `hc send --if idle --json -- <terminal> <text>` (no `--force`, no clipboard, no `terminal.paste`)
+// to the single unambiguous live Firstmate terminal verified from the configured home's session lock
+// holder. Submitting a reply does not itself resolve an ask or merge PRs, and adds no new storage,
+// shared Board command, or sync contract.
 import { View, div } from "gpui-kit";
 import { ScrollHandle, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
   checking,
   closeOverlay,
   exec,
-  focused,
   layout,
   props,
   readTextFile,
-  run,
   settings,
   theme,
   watchFolder,
 } from "herdr";
 import {
-  formatChatAnswerDraft,
+  formatChatAnswer,
   handlePopupKey,
   normalizeHome,
   parseChatAsks,
+  parseHcSendResult,
   resolveHomeFromLayout,
 } from "./state.js";
 
@@ -35,13 +35,9 @@ const DATA_FONT = "Geist Mono";
 const MIN_GAP_MS = 1000;
 const REFRESH_FALLBACK_MS = 30000;
 const REFRESH_TIMEOUT_MS = 15000;
-const ENTER_RELEASE_TIMEOUT_MS = 2000;
 const SUBMIT_NEWLINE_MAX_GAP_MS = 100;
-const ENTER_NOT_RELEASED =
-  "Enter was not seen released, so nothing was drafted. Your reply is unchanged; click Draft reply to draft it.";
 const DETAIL_FIRST_CHOICE_INDEX = 2;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
-const IMAGE_OR_FILE_CLIPBOARD_TYPE = /picture|PNG|TIFF|JPEG|GIF|PDF|BMP|jp2|heic|8BPS|icns|RTFD|furl|file|alias|«class fss »/i;
 
 function koreaDateTime(iso) {
   const ms = ISO_TIMESTAMP.test(iso) ? Date.parse(iso) : NaN;
@@ -64,14 +60,8 @@ export default class FmDecisions extends View {
     this.lastRefresh = 0;
     this.updatedAt = "";
     this.error = null;
-    this.draftError = "";
-    this.drafting = false;
-    this.pasting = false;
-    this.enterDown = false;
-    /** @type {(() => void) | null} */
-    this.enterReleased = null;
-    /** @type {(() => void) | null} */
-    this.enterRepeated = null;
+    this.sendError = "";
+    this.sending = false;
     /** @type {{ timer: any } | null} */
     this.activeRefresh = null;
     /** @type {any} */
@@ -85,7 +75,7 @@ export default class FmDecisions extends View {
     this.cursorKey = null;
 
     /** @type {Map<string, { free: boolean, choice: string, freeText: string }>} */
-    this.draftInputs = new Map();
+    this.replyInputs = new Map();
 
     this.editorFocused = false;
     this.syncingInput = false;
@@ -108,10 +98,10 @@ export default class FmDecisions extends View {
     });
     this.replyInput.on("change", (_e, cx) => {
       if (this.syncingInput || !this.selectedKey) return;
-      const draft = this.draftInputs.get(this.selectedKey);
-      this.replyBeforeChange = draft.freeText;
+      const input = this.replyInputs.get(this.selectedKey);
+      this.replyBeforeChange = input.freeText;
       this.replyChangedAt = Date.now();
-      draft.freeText = this.replyInput.value();
+      input.freeText = this.replyInput.value();
       this.scrollToChoice(this.selectedKey);
       cx.notify();
     });
@@ -138,32 +128,30 @@ export default class FmDecisions extends View {
     this.closed = true;
     this.activeRefresh?.timer?.cancel?.();
     this.activeRefresh = null;
-    this.enterReleased?.();
     try { this.stateWatch?.cancel?.(); } catch {}
     this.stateWatch = null;
     try { this.replyInput?.release?.(); } catch {}
   }
 
   closeSelf() {
-    if (this.pasting) return;
     const id = props()?.overlay;
     if (id) closeOverlay(id);
   }
 
   enteredReplies() {
     return JSON.stringify(
-      [...this.draftInputs]
+      [...this.replyInputs]
         .map(([askKey, { free, choice, freeText }]) => [askKey, free, free ? freeText : choice])
         .filter(([, , reply]) => reply !== ""),
     );
   }
 
   syncReplyInput(askKey) {
-    const draft = this.draftInputs.get(askKey);
+    const input = this.replyInputs.get(askKey);
     this.replyBeforeChange = null;
     this.syncingInput = true;
     try {
-      this.replyInput.set_value(draft.freeText);
+      this.replyInput.set_value(input.freeText);
     } finally {
       this.syncingInput = false;
     }
@@ -172,14 +160,14 @@ export default class FmDecisions extends View {
   undoSubmitNewline() {
     const before = this.replyBeforeChange;
     if (before === null || Date.now() - this.replyChangedAt > SUBMIT_NEWLINE_MAX_GAP_MS) return;
-    const draft = this.draftInputs.get(this.selectedKey);
+    const input = this.replyInputs.get(this.selectedKey);
     const cursor = this.replyInput.selected_range().start;
-    const newline = draft.freeText.slice(0, cursor).match(/\n[ \t]*$/);
+    const newline = input.freeText.slice(0, cursor).match(/\n[ \t]*$/);
     if (!newline) return;
-    const prefix = draft.freeText.slice(0, newline.index);
-    const suffix = draft.freeText.slice(cursor);
+    const prefix = input.freeText.slice(0, newline.index);
+    const suffix = input.freeText.slice(cursor);
     if (before.length < prefix.length + suffix.length || !before.startsWith(prefix) || !before.endsWith(suffix)) return;
-    draft.freeText = before;
+    input.freeText = before;
     this.syncReplyInput(this.selectedKey);
   }
 
@@ -304,7 +292,7 @@ export default class FmDecisions extends View {
   }
 
   openDetail(askKey, cx) {
-    if (this.pasting) return;
+    if (this.sending) return;
     const item = this.items.find((x) => x.askKey === askKey);
     if (!item) return;
     this.selectedKey = askKey;
@@ -312,8 +300,8 @@ export default class FmDecisions extends View {
     this.view = "detail";
     this.detailScroll.scroll_to_item(0);
     // No preselected preset option; when there are no preset options at all, open directly to free text.
-    if (!this.draftInputs.has(askKey)) {
-      this.draftInputs.set(askKey, { free: item.options.length === 0, choice: "", freeText: "" });
+    if (!this.replyInputs.has(askKey)) {
+      this.replyInputs.set(askKey, { free: item.options.length === 0, choice: "", freeText: "" });
     }
     this.syncReplyInput(askKey);
     this.handle.focus();
@@ -321,7 +309,7 @@ export default class FmDecisions extends View {
   }
 
   goBack(cx) {
-    if (this.pasting) return;
+    if (this.sending) return;
     this.view = "list";
     this.moveCursor(this.items.some((x) => x.askKey === this.selectedKey) ? this.selectedKey : this.cursorKey);
     this.releaseEditor();
@@ -329,20 +317,20 @@ export default class FmDecisions extends View {
   }
 
   selectOption(askKey, choice, cx) {
-    if (this.pasting) return;
-    const draft = this.draftInputs.get(askKey);
-    draft.free = false;
-    draft.choice = choice;
+    if (this.sending) return;
+    const input = this.replyInputs.get(askKey);
+    input.free = false;
+    input.choice = choice;
     this.releaseEditor();
     this.scrollToChoice(askKey);
     cx.notify();
   }
 
   selectFreeText(askKey, cx) {
-    if (this.pasting) return;
-    const draft = this.draftInputs.get(askKey);
-    draft.free = true;
-    draft.choice = "";
+    if (this.sending) return;
+    const input = this.replyInputs.get(askKey);
+    input.free = true;
+    input.choice = "";
     this.replyInput.focus();
     this.scrollToChoice(askKey);
     cx.notify();
@@ -351,20 +339,20 @@ export default class FmDecisions extends View {
   scrollToChoice(askKey) {
     const item = this.items.find((x) => x.askKey === askKey);
     if (!item) return;
-    const { free, choice } = this.draftInputs.get(askKey);
+    const { free, choice } = this.replyInputs.get(askKey);
     const editorIndex = item.options.length ? item.options.length + 1 : 0;
     const at = free ? editorIndex : item.options.findIndex((opt) => opt.key === choice);
     this.detailScroll.scroll_to_item(DETAIL_FIRST_CHOICE_INDEX + at);
   }
 
   moveChoice(delta, cx) {
-    if (this.pasting) return;
+    if (this.sending) return;
     const item = this.items.find((x) => x.askKey === this.selectedKey);
     if (!item) return;
-    const draft = this.draftInputs.get(item.askKey);
+    const input = this.replyInputs.get(item.askKey);
     const options = item.options;
     const choices = [...options.map((opt) => ({ free: false, choice: opt.key })), { free: true, choice: "" }];
-    const curIdx = draft.free ? options.length : options.findIndex((opt) => opt.key === draft.choice);
+    const curIdx = input.free ? options.length : options.findIndex((opt) => opt.key === input.choice);
     const nextIdx =
       curIdx < 0
         ? delta > 0
@@ -372,8 +360,8 @@ export default class FmDecisions extends View {
           : choices.length - 1
         : Math.max(0, Math.min(choices.length - 1, curIdx + delta));
     const next = choices[nextIdx];
-    draft.free = next.free;
-    draft.choice = next.choice;
+    input.free = next.free;
+    input.choice = next.choice;
     // Keep keyboard focus on the popup while stepping through choices so k/Up can move back off the free-text row.
     this.releaseEditor();
     this.scrollToChoice(item.askKey);
@@ -381,226 +369,125 @@ export default class FmDecisions extends View {
   }
 
   submitDetail(cx) {
-    if (this.drafting || this.pasting) return;
+    if (this.sending) return;
     const item = this.items.find((x) => x.askKey === this.selectedKey);
     if (!item) return;
-    const draft = this.draftInputs.get(item.askKey);
-    const formatted = formatChatAnswerDraft(item.id, {
-      free: draft.free,
-      choice: draft.choice,
+    const input = this.replyInputs.get(item.askKey);
+    const formatted = formatChatAnswer(item.id, {
+      free: input.free,
+      choice: input.choice,
       options: item.options,
-      freeText: draft.freeText,
+      freeText: input.freeText,
     });
     if (formatted.ok) {
-      this.draftReply(item, cx, { viaEnter: true });
-    } else if (draft.free) {
+      this.sendReply(item, cx);
+    } else if (input.free) {
       this.replyInput.focus();
       this.scrollToChoice(item.askKey);
       cx.notify();
     }
   }
 
-  // Popup-local mirror of fm-board's verified live Firstmate terminal lookup (lock + hc + ps).
+  // Configured-home live Firstmate lock holder -> single unambiguous live hc terminal via PID / ancestry.
+  // Never routes by focused terminal, terminal name, or heuristic.
   async firstmateTerminal() {
     try {
-      if (!this.homePath) return null;
+      if (!this.homePath) {
+        return { ok: false, error: "Firstmate home not configured; nothing was sent." };
+      }
       const ready = await this.fm("fm-inbox.sh", ["ready"]);
-      if (ready.code !== 0) return null;
+      if (ready.code !== 0) {
+        return { ok: false, error: "Could not verify the live Firstmate lock; nothing was sent." };
+      }
       const { lock } = JSON.parse(ready.stdout);
-      if (lock?.state !== "held" || lock.live_harness !== true) return null;
+      if (lock?.state !== "held" || lock.live_harness !== true) {
+        return { ok: false, error: "Could not find the live Firstmate terminal; nothing was sent." };
+      }
       const holder = lock.pid;
-      if (!Number.isSafeInteger(holder) || holder <= 1) return null;
+      if (!Number.isSafeInteger(holder) || holder <= 1) {
+        return { ok: false, error: "Could not find the live Firstmate terminal; nothing was sent." };
+      }
       const r = await exec("hc", ["ls", "--json"]);
-      if (r.code !== 0) return null;
+      if (r.code !== 0) {
+        return { ok: false, error: "Could not inspect live Herdr terminals; nothing was sent." };
+      }
+      const directMatches = [];
       const live = [];
+      const seenAddresses = new Set();
       for (const { address, state } of JSON.parse(r.stdout).terminals ?? []) {
-        if (state !== "live") continue;
-        const detail = await exec("hc", ["get", address, "--json"]);
+        if (state !== "live" || typeof address !== "string" || !address.trim() || seenAddresses.has(address)) continue;
+        seenAddresses.add(address);
+        const detail = await exec("hc", ["get", "--json", "--", address]);
         if (detail.code !== 0) continue;
         const terminal = JSON.parse(detail.stdout);
         if (terminal.state !== "live") continue;
-        if (terminal.foreground?.pid === holder) return address;
+        if (terminal.foreground?.pid === holder || terminal.pid === holder) {
+          directMatches.push(address);
+        }
         live.push({ address, pid: terminal.pid });
       }
-      const seen = new Set();
+      if (directMatches.length === 1) return { ok: true, terminal: directMatches[0] };
+      if (directMatches.length > 1) {
+        return { ok: false, error: "Multiple live terminals matched the Firstmate session; nothing was sent." };
+      }
+      const seenPids = new Set();
       let pid = holder;
-      while (pid > 1 && !seen.has(pid)) {
-        seen.add(pid);
+      while (pid > 1 && !seenPids.has(pid)) {
+        seenPids.add(pid);
         const parent = await exec("ps", ["-o", "ppid=", "-p", String(pid)]);
-        if (parent.code !== 0 || !/^\d+$/.test(parent.stdout.trim())) return null;
+        if (parent.code !== 0 || !/^\d+$/.test(parent.stdout.trim())) break;
         pid = Number(parent.stdout.trim());
-        const terminal = live.find((x) => x.pid === pid);
-        if (terminal) return terminal.address;
+        const matches = live.filter((x) => x.pid === pid);
+        if (matches.length === 1) return { ok: true, terminal: matches[0].address };
+        if (matches.length > 1) {
+          return { ok: false, error: "Multiple live terminals matched the Firstmate session; nothing was sent." };
+        }
       }
     } catch {}
-    return null;
+    return { ok: false, error: "Could not find the live Firstmate terminal; nothing was sent." };
   }
 
-  // Popup-local mirror of fm-board's clipboard-preserving draft-paste path (Herdr refuses imports
-  // outside a mod's folder). Checks popup focus before `agent.focus`; after `agent.focus`, relies
-  // on `focused()?.terminal === terminal` and clipboard conflict checks rather than requiring the
-  // popup handle to retain keyboard focus. Throws when nothing was inserted; returns cleanupError
-  // (or "") once the draft is inserted.
-  async pasteToFirstmate(terminal, line, cx, assertSafe) {
-    this.pasting = true;
-    let inserted = false;
-    let cleanupError = "";
-    let saved = null;
-    let written = false;
-    let writtenCount = null;
-    const clip = (script, ...args) =>
-      exec("/usr/bin/env", ["LC_ALL=en_US.UTF-8", "sh", "-c", script, "decisions-clipboard", ...args]);
-    const pasteboardCount = async () => {
-      const r = await exec("/usr/bin/env", [
-        "LC_ALL=en_US.UTF-8",
-        "osascript",
-        "-l",
-        "JavaScript",
-        "-e",
-        'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.changeCount',
-      ]);
-      const n = r.code === 0 ? Number(r.stdout.trim()) : NaN;
-      if (!Number.isInteger(n)) throw new Error("Could not read the clipboard version");
-      return n;
-    };
-    try {
-      const count0 = await pasteboardCount();
-      const info = await exec("/usr/bin/env", ["LC_ALL=en_US.UTF-8", "osascript", "-e", "clipboard info"]);
-      if (info.code !== 0) throw new Error("Could not read the clipboard types");
-      if ((await pasteboardCount()) !== count0) throw new Error("Clipboard changed while drafting; try again");
-      const types = info.stdout.trim().split(", ").filter((x, i) => x && i % 2 === 0);
-      if (types.some((x) => IMAGE_OR_FILE_CLIPBOARD_TYPE.test(x))) {
-        throw new Error("Clipboard holds an image or file, so nothing was drafted. Paste it first, then try again.");
-      }
-      assertSafe({ requirePopupFocus: true });
-      run("agent.focus", { terminal });
-      await new Promise((resolve) => cx.timer.after(100, () => resolve(null)));
-      if (focused()?.terminal !== terminal) throw new Error("Could not focus the Firstmate terminal");
-      if ((await pasteboardCount()) !== count0) throw new Error("Clipboard changed while drafting; try again");
-      const previous = await clip(
-        'f=$(mktemp -t fm-decisions-clipboard) || exit 1; pbpaste > "$f" || { rm -f "$f"; exit 1; }; '
-          + 'if [ "$1" = filled ] && [ ! -s "$f" ]; then rm -f "$f"; exit 3; fi; printf \'%s\' "$f"',
-        types.length ? "filled" : "empty",
-      );
-      if (previous.code === 3) {
-        throw new Error("Clipboard holds no plain text, so nothing was drafted. Paste it first, then try again.");
-      }
-      if (previous.code !== 0 || !previous.stdout) throw new Error("Could not save clipboard text");
-      saved = previous.stdout;
-      if ((await pasteboardCount()) !== count0) throw new Error("Clipboard changed while drafting; try again");
-      const copied = await clip('printf \'%s\' "$1" | pbcopy', line);
-      if (copied.code !== 0) throw new Error("Could not copy the reply draft");
-      written = true;
-      writtenCount = await pasteboardCount().catch(() => null);
-      if (focused()?.terminal !== terminal) throw new Error("Firstmate terminal focus changed; try again");
-      assertSafe({ requirePopupFocus: false });
-      run("terminal.paste");
-      inserted = true;
-      await new Promise((resolve) => cx.timer.after(300, () => resolve(null)));
-    } finally {
-      try {
-        if (saved !== null) {
-          const currentCount = written ? await pasteboardCount().catch(() => null) : null;
-          const changedElsewhere = writtenCount !== null && currentCount !== null && currentCount !== writtenCount;
-          if (written && !changedElsewhere) {
-            const restored = await clip('pbcopy < "$1"; s=$?; rm -f "$1"; exit $s', saved);
-            if (restored.code !== 0) throw new Error("Could not restore clipboard text");
-          } else {
-            await clip('rm -f "$1"', saved);
-          }
-        }
-      } catch (e) {
-        if (!inserted) throw e;
-        cleanupError = e instanceof Error ? e.message : String(e);
-      } finally {
-        this.pasting = false;
-        if (!this.closed && !this.editorFocused && (!inserted || cleanupError)) this.handle.focus();
-      }
-    }
-    return cleanupError;
-  }
-
-  async waitForEnterRelease(cx) {
-    if (!this.enterDown) return;
-    await new Promise((resolve) => {
-      let timer;
-      this.enterReleased = () => {
-        timer?.cancel?.();
-        this.enterReleased = null;
-        this.enterRepeated = null;
-        resolve(null);
-      };
-      this.enterRepeated = () => {
-        timer?.cancel?.();
-        timer = cx.timer.after(ENTER_RELEASE_TIMEOUT_MS, () => this.enterReleased?.());
-      };
-      this.enterRepeated();
-    });
-  }
-
-  draftReply(item, cx, { viaEnter = false } = {}) {
-    if (this.drafting) return;
-    // Captured before async lookup/paste so a file reorder or navigation during it cannot misroute.
+  sendReply(item, cx) {
+    if (this.sending) return;
+    // Captured before async lookup/re-read so a file reorder or change cannot misroute.
     const { askKey, id } = item;
-    const draft = this.draftInputs.get(askKey);
-    const formatted = formatChatAnswerDraft(id, {
-      free: draft.free,
-      choice: draft.choice,
+    const input = this.replyInputs.get(askKey);
+    const formatted = formatChatAnswer(id, {
+      free: input.free,
+      choice: input.choice,
       options: item.options,
-      freeText: draft.freeText,
+      freeText: input.freeText,
     });
     if (!formatted.ok) {
-      this.draftError = formatted.error;
+      this.sendError = formatted.error;
       cx.notify();
       return;
     }
 
     const enteredReplies = this.enteredReplies();
     const fromEditor = this.editorFocused;
-    this.drafting = true;
-    this.enterDown = viaEnter;
-    this.draftError = "";
+    this.sending = true;
+    this.sendError = "";
     this.releaseEditor();
     cx.notify();
 
-    const assertContext = ({ requirePopupFocus }) => {
-      if (this.closed) throw new Error("The popup closed, so nothing was drafted.");
-      if (this.error) throw new Error(`Could not load chat questions, so nothing was drafted: ${this.error}`);
+    const assertSafe = () => {
+      if (this.closed) throw new Error("The popup closed, so nothing was sent.");
+      if (this.error) throw new Error(`Could not load chat questions, so nothing was sent: ${this.error}`);
       if (!this.items.some((x) => x.askKey === askKey)) {
-        throw new Error("This question changed or is no longer waiting in chat, so nothing was drafted.");
+        throw new Error("This question changed or is no longer waiting in chat, so nothing was sent.");
       }
-      if (this.editorFocused) throw new Error("A reply is being edited, so nothing was drafted. Finish it, then try again.");
+      if (this.editorFocused) throw new Error("A reply is being edited, so nothing was sent. Finish it, then try again.");
       if (this.enteredReplies() !== enteredReplies) {
-        throw new Error("A reply changed while drafting, so nothing was drafted. Check it, then try again.");
+        throw new Error("A reply changed while sending, so nothing was sent. Check it, then try again.");
       }
-      if (viaEnter && (this.view !== "detail" || this.selectedKey !== askKey)) {
-        throw new Error("Another page was opened while drafting, so nothing was drafted.");
-      }
-      if (requirePopupFocus && !this.handle.is_focused()) {
-        throw new Error("The popup lost the keyboard, so nothing was drafted; try again");
-      }
-    };
-    const assertSafe = (checks) => {
-      assertContext(checks);
-      if (this.enterDown) throw new Error(ENTER_NOT_RELEASED);
     };
 
     cx.spawn(async (cx) => {
       try {
-        if (viaEnter) {
-          await this.waitForEnterRelease(cx);
-          if (this.closed) return;
-          assertContext({ requirePopupFocus: true });
-          if (this.enterDown) {
-            if (fromEditor) this.replyInput.focus();
-            throw new Error(ENTER_NOT_RELEASED);
-          }
-        }
-        const terminal = await this.firstmateTerminal();
+        const target = await this.firstmateTerminal();
         if (this.closed) return;
-        if (!terminal) {
-          throw new Error("Could not find the live Firstmate terminal; nothing was drafted.");
-        }
+        if (!target.ok) throw new Error(target.error);
         try {
           const loaded = await this.loadAsks();
           if (this.closed) return;
@@ -609,36 +496,26 @@ export default class FmDecisions extends View {
           if (this.closed) return;
           this.applyLoadError(e);
         }
-        assertSafe({ requirePopupFocus: true });
-        const cleanupError = await this.pasteToFirstmate(terminal, formatted.terminalLine, cx, assertSafe);
+        assertSafe();
+        const result = await exec("hc", ["send", "--if", "idle", "--json", "--", target.terminal, formatted.terminalLine]);
         if (this.closed) return;
-        if (!cleanupError) {
-          this.closeSelf();
-          run("agent.focus", { terminal });
-        } else {
-          this.draftError = `${id}: draft placed in Firstmate input, but cleanup failed: ${cleanupError}`;
-        }
+        const parsed = parseHcSendResult(result);
+        if (!parsed.ok) throw new Error(parsed.error);
+        this.closeSelf();
       } catch (e) {
         if (this.closed) return;
-        this.draftError = `${id}: ${e instanceof Error ? e.message : String(e)}`;
+        this.sendError = `${id}: ${e instanceof Error ? e.message : String(e)}`;
+        if (fromEditor && this.view === "detail" && this.selectedKey === askKey && this.items.some((x) => x.askKey === askKey)) {
+          this.replyInput.focus();
+        }
       } finally {
-        this.drafting = false;
+        this.sending = false;
         if (!this.closed) cx.notify();
       }
     });
   }
 
-  onKeyUp(e) {
-    if (e.key !== "enter") return;
-    this.enterDown = false;
-    this.enterReleased?.();
-  }
-
   onKeyDown(e, cx) {
-    if (e.key === "enter" && this.drafting) {
-      this.enterDown = true;
-      this.enterRepeated?.();
-    }
     const res = handlePopupKey(
       { view: this.view, cursorKey: this.cursorKey, selectedKey: this.selectedKey },
       e,
@@ -1173,13 +1050,13 @@ export default class FmDecisions extends View {
       return v_flex().id("decisions-detail-view").w_full().flex_initial().min_h(0).child(backBar).child(missingBody);
     }
 
-    const draft = this.draftInputs.get(item.askKey);
+    const input = this.replyInputs.get(item.askKey);
     const options = item.options;
-    const canDraft = !this.drafting && formatChatAnswerDraft(item.id, {
-      free: draft.free,
-      choice: draft.choice,
+    const canSend = !this.sending && formatChatAnswer(item.id, {
+      free: input.free,
+      choice: input.choice,
       options,
-      freeText: draft.freeText,
+      freeText: input.freeText,
     }).ok;
 
     const recRaw = String(item.recommended ?? "").trim();
@@ -1289,7 +1166,7 @@ export default class FmDecisions extends View {
 
     sheet.children(
       options.map((opt) => {
-        const selected = !draft.free && draft.choice === opt.key;
+        const selected = !input.free && input.choice === opt.key;
         return h_flex()
           .id(`decision-opt-${opt.key}`)
           .flex_none()
@@ -1340,7 +1217,7 @@ export default class FmDecisions extends View {
       }),
     );
 
-    const freeSelected = draft.free;
+    const freeSelected = input.free;
     if (options.length) {
       sheet.child(
         h_flex()
@@ -1397,8 +1274,8 @@ export default class FmDecisions extends View {
     }
 
     const detailHint = this.editorFocused
-      ? "Enter New line · Cmd+Enter Draft · Esc Close"
-      : `${options.length ? "A–Z Choose (Shift+R/J/K for R/J/K) · j/k ↑/↓ Move · " : ""}Enter Draft (or start writing) · Cmd+Enter Draft while writing · r Refresh · Backspace · Esc`;
+      ? "Enter New line · Cmd+Enter Send · Esc Close"
+      : `${options.length ? "A–Z Choose (Shift+R/J/K for R/J/K) · j/k ↑/↓ Move · " : ""}Enter Send (or start writing) · Cmd+Enter Send while writing · r Refresh · Backspace · Esc`;
 
     const detailFooter = h_flex()
       .id("decision-detail-footer")
@@ -1421,7 +1298,7 @@ export default class FmDecisions extends View {
               .font_family(DATA_FONT)
               .text_size(10.5)
               .text_color(t.dim)
-              .child(`Drafts unsent [Chat answer] for ${item.id} · never presses Enter or merges`),
+              .child(`Sends [Chat answer] for ${item.id} to Firstmate chat (when idle) · never merges`),
           )
           .child(
             div()
@@ -1433,9 +1310,9 @@ export default class FmDecisions extends View {
           ),
       )
       .child(
-        this.button("decision-draft-submit", this.drafting ? "Drafting…" : "Draft reply", t, (cx) => this.draftReply(item, cx), {
+        this.button("decision-send-submit", this.sending ? "Sending…" : "Send reply", t, (cx) => this.sendReply(item, cx), {
           primary: true,
-          disabled: !canDraft,
+          disabled: !canSend,
         }),
       );
 
@@ -1463,7 +1340,6 @@ export default class FmDecisions extends View {
       .text_color(t.foreground)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
-      .on_key_up((e) => this.onKeyUp(e))
       .child(this.renderHeader(t))
       .when(Boolean(this.error), (el) =>
         el.child(this.renderErrorBanner(
@@ -1472,7 +1348,7 @@ export default class FmDecisions extends View {
           t,
         )),
       )
-      .when(Boolean(this.draftError), (el) => el.child(this.renderErrorBanner("decision-action-error", this.draftError, t)))
+      .when(Boolean(this.sendError), (el) => el.child(this.renderErrorBanner("decision-action-error", this.sendError, t)))
       .child(this.view === "detail" ? this.renderDetailView(t) : this.renderListView(t));
   }
 }

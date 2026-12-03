@@ -155,6 +155,18 @@ test("parseHcSendResult accepts confirmed JSON delivery and rejects non-zero, re
     parseHcSendResult({ code: 0, stdout: JSON.stringify({ turn: 0, status: null, started: null }), stderr: "" }),
     { ok: true, turn: 0, status: null },
   );
+  for (const [receipt, status] of [
+    [{ turn: 5 }, null],
+    [{ turn: 5, started: true }, null],
+    [{ turn: 5, status: "working" }, "working"],
+    [{ turn: 5, status: "done", started: null }, "done"],
+  ]) {
+    assert.deepEqual(
+      parseHcSendResult({ code: 0, stdout: JSON.stringify(receipt), stderr: "" }),
+      { ok: true, turn: 5, status },
+      `expected confirmed send for stdout=${JSON.stringify(receipt)}`,
+    );
+  }
 
   const mismatch = parseHcSendResult({
     code: 1,
@@ -184,8 +196,6 @@ test("parseHcSendResult accepts confirmed JSON delivery and rejects non-zero, re
     JSON.stringify({ sent: false, reason: "not idle" }),
     JSON.stringify({ ok: false, message: "declined" }),
     JSON.stringify({ error: { kind: "blocked", message: "blocked" } }),
-    JSON.stringify({ turn: 5 }),
-    JSON.stringify({ turn: 5, status: "working" }),
     JSON.stringify({ turn: 5, started: false }),
     JSON.stringify({ started: false, status: "working" }),
     JSON.stringify({ turn: 5, status: "working", started: false, refused: true }),

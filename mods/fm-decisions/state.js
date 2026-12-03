@@ -222,11 +222,7 @@ export function parseHcSendResult(result) {
       "hc send skipped or refused delivery; nothing was sent.";
     return { ok: false, error: reason };
   }
-  if (
-    !Number.isSafeInteger(data.turn) || data.turn < 0 ||
-    (data.status !== null && typeof data.status !== "string") ||
-    (data.started !== null && typeof data.started !== "boolean")
-  ) {
+  if (!Number.isSafeInteger(data.turn) || data.turn < 0) {
     return { ok: false, error: "hc send did not confirm delivery; check Firstmate chat before retrying." };
   }
   // hc 0.1.23 returns turn and status after paste and submit. started tracks agent activity afterwards.
@@ -236,7 +232,7 @@ export function parseHcSendResult(result) {
       error: "Reply was sent to Firstmate, but it did not start working; check Firstmate chat before retrying.",
     };
   }
-  return { ok: true, turn: data.turn, status: data.status };
+  return { ok: true, turn: data.turn, status: typeof data.status === "string" ? data.status : null };
 }
 
 const SHIFT_OPTION_LETTERS = new Set(["r", "j", "k"]);

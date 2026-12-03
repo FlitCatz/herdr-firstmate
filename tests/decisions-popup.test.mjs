@@ -196,6 +196,8 @@ test("parseHcSendResult accepts confirmed JSON delivery and rejects non-zero, re
     JSON.stringify({ sent: false, reason: "not idle" }),
     JSON.stringify({ ok: false, message: "declined" }),
     JSON.stringify({ error: { kind: "blocked", message: "blocked" } }),
+    JSON.stringify({ turn: 5, status: { state: "working" } }),
+    JSON.stringify({ turn: 5, status: "idle", started: "false" }),
     JSON.stringify({ turn: 5, started: false }),
     JSON.stringify({ started: false, status: "working" }),
     JSON.stringify({ turn: 5, status: "working", started: false, refused: true }),

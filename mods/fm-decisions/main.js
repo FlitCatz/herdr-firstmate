@@ -4,8 +4,8 @@
 // Submits the formatted single-line `[Chat answer] <id>: ...` reply directly via guarded
 // `hc send --json -- <terminal> <text>` (no `--force`, no clipboard, no `terminal.paste`)
 // to the single unambiguous live Firstmate terminal verified from the configured home's session lock
-// holder, only while that terminal's own agent status is `idle` or `done`. Submitting a reply does not itself resolve an ask or merge PRs, and adds no new storage,
-// shared Board command, or sync contract.
+// holder, while its agent status is `idle`, `done`, or `working`. Submitting a reply does not itself
+// resolve an ask or merge PRs, and adds no new storage, shared Board command, or sync contract.
 import { View, div } from "gpui-kit";
 import { ScrollHandle, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
@@ -38,12 +38,12 @@ const REFRESH_TIMEOUT_MS = 15000;
 const SUBMIT_NEWLINE_MAX_GAP_MS = 100;
 const DETAIL_FIRST_CHOICE_INDEX = 2;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/;
-const SENDABLE_AGENT_STATES = new Set(["idle", "done"]);
+const SENDABLE_AGENT_STATES = new Set(["idle", "done", "working"]);
 
 function readyTerminal({ address, agentState }) {
   if (SENDABLE_AGENT_STATES.has(agentState)) return { ok: true, terminal: address };
   const shown = typeof agentState === "string" && agentState.trim() ? agentState.trim() : "unknown";
-  return { ok: false, error: `Firstmate chat is ${shown}, not idle or done; nothing was sent.` };
+  return { ok: false, error: `Firstmate chat is ${shown}. Nothing was sent.` };
 }
 
 function koreaDateTime(iso) {
@@ -1306,7 +1306,7 @@ export default class FmDecisions extends View {
               .font_family(DATA_FONT)
               .text_size(10.5)
               .text_color(t.dim)
-              .child(`Sends [Chat answer] for ${item.id} to Firstmate chat (when idle or done) · never merges`),
+              .child(`Sends [Chat answer] for ${item.id} to Firstmate chat · queues while working · never merges`),
           )
           .child(
             div()

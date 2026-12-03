@@ -188,8 +188,8 @@ function formatHcError(err) {
 
 /**
  * Inspects the result of `hc send --json -- <terminal> <text>`.
- * Non-zero exits, structured errors, skipped/refused flags, missing delivery turn, or `started === false`
- * all return `{ ok: false, error }` so the popup preserves the reply and never auto-retries.
+ * A successful send reports the turn and status at submission. For an already working
+ * terminal, a new turn is unnecessary for the submitted reply to be queued.
  * @param {{ code?: number, stdout?: string, stderr?: string } | null | undefined} result
  */
 export function parseHcSendResult(result) {
@@ -222,16 +222,21 @@ export function parseHcSendResult(result) {
       "hc send skipped or refused delivery; nothing was sent.";
     return { ok: false, error: reason };
   }
-  if (!Number.isSafeInteger(data.turn) || data.turn < 0) {
+  if (
+    !Number.isSafeInteger(data.turn) || data.turn < 0 ||
+    (data.status !== null && typeof data.status !== "string") ||
+    (data.started !== null && typeof data.started !== "boolean")
+  ) {
     return { ok: false, error: "hc send did not confirm delivery; check Firstmate chat before retrying." };
   }
-  if (data.started === false) {
+  // hc 0.1.23 returns turn and status after paste and submit. started tracks agent activity afterwards.
+  if (data.started === false && data.status !== "working") {
     return {
       ok: false,
       error: "Reply was sent to Firstmate, but it did not start working; check Firstmate chat before retrying.",
     };
   }
-  return { ok: true, turn: data.turn, status: typeof data.status === "string" ? data.status : null };
+  return { ok: true, turn: data.turn, status: data.status };
 }
 
 const SHIFT_OPTION_LETTERS = new Set(["r", "j", "k"]);

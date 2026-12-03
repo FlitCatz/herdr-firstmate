@@ -146,7 +146,7 @@ test("formatChatAnswer formats single-line [Chat answer] presets and free text w
   assert.equal(multiline.terminalLine.includes("\r"), false);
 });
 
-test("parseHcSendResult accepts confirmed JSON delivery and rejects non-zero, refused, skipped, missing-turn, or unstarted sends", () => {
+test("parseHcSendResult accepts confirmed JSON delivery and rejects non-zero, refused, skipped, or incomplete receipts", () => {
   assert.deepEqual(
     parseHcSendResult({ code: 0, stdout: JSON.stringify({ turn: 5, status: "idle", started: true, wait: null }), stderr: "" }),
     { ok: true, turn: 5, status: "idle" },
@@ -165,7 +165,7 @@ test("parseHcSendResult accepts confirmed JSON delivery and rejects non-zero, re
   assert.match(mismatch.error, /t7 is working, not idle.*nothing was typed/);
 
   const blocked = parseHcSendResult({
-    code: 1,
+    code: 9,
     stdout: "",
     stderr: JSON.stringify({ error: { kind: "blocked", message: "t7 is blocked (permission)", hint: "typing would answer its dialog" } }),
   });
@@ -184,7 +184,11 @@ test("parseHcSendResult accepts confirmed JSON delivery and rejects non-zero, re
     JSON.stringify({ sent: false, reason: "not idle" }),
     JSON.stringify({ ok: false, message: "declined" }),
     JSON.stringify({ error: { kind: "blocked", message: "blocked" } }),
-    JSON.stringify({ status: "idle" }),
+    JSON.stringify({ turn: 5 }),
+    JSON.stringify({ turn: 5, status: "working" }),
+    JSON.stringify({ turn: 5, started: false }),
+    JSON.stringify({ started: false, status: "working" }),
+    JSON.stringify({ turn: 5, status: "working", started: false, refused: true }),
     JSON.stringify({ turn: 5, status: "idle", started: false }),
   ]) {
     const res = parseHcSendResult({ code: 0, stdout: badStdout, stderr: "" });
@@ -947,15 +951,43 @@ test("FmDecisions verifies the live lock holder via PID/ancestry only and refuse
   assert.match(ambiguous.byId("decision-action-error")?.text ?? "", /Multiple live terminals matched the Firstmate session; nothing was sent/);
 });
 
-test("FmDecisions sends only when the verified Firstmate terminal reports idle or done", async () => {
+function terminalWithStatus(address, status) {
+  return {
+    code: 0,
+    stdout: JSON.stringify({ address, state: "live", pid: 4000, foreground: { pid: 4242 }, status }),
+    stderr: "",
+  };
+}
+
+test("FmDecisions submits one answer to a working Firstmate and closes on a confirmed send without a new turn", async () => {
+  const app = await mountDecisions({
+    file: makeChatAsksJson([makeAsk({ id: "ask-working" })]),
+    execHandler: async (cmd, args) => {
+      if (cmd === "hc" && args[0] === "get") {
+        return terminalWithStatus(args.at(-1), { app: "claude-code", state: "working" });
+      }
+      if (cmd === "hc" && args[0] === "send") {
+        // hc 0.1.23 returns the status and turn at submission, plus later turn-start detection.
+        return { code: 0, stdout: JSON.stringify({ turn: 4, status: "working", started: false }), stderr: "" };
+      }
+      return undefined;
+    },
+  });
+  startSend(app);
+  await app.flush();
+  assert.equal(app.byId("decision-action-error")?.text, undefined);
+  assert.deepEqual(
+    app.execCalls.filter(({ cmd, args }) => cmd === "hc" && args[0] === "send").map(({ args }) => [...args]),
+    [["send", "--json", "--", "t-firstmate", "[Chat answer] ask-working: A Inline cell editor"]],
+  );
+  assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"]);
+});
+
+test("FmDecisions sends to idle or done and refuses blocked, error, and unknown destinations", async () => {
   const file = makeChatAsksJson([makeAsk({ id: "ask-status" })]);
   const withStatus = (status) => async (cmd, args) => {
     if (cmd === "hc" && args[0] === "get") {
-      return {
-        code: 0,
-        stdout: JSON.stringify({ address: args.at(-1), state: "live", pid: 4000, foreground: { pid: 4242 }, ...(status === undefined ? {} : { status }) }),
-        stderr: "",
-      };
+      return terminalWithStatus(args.at(-1), status);
     }
     return undefined;
   };
@@ -969,11 +1001,10 @@ test("FmDecisions sends only when the verified Firstmate terminal reports idle o
   }
 
   const refused = [
-    ["working", { app: "claude-code", state: "working" }, /Firstmate chat is working, not idle or done; nothing was sent/],
-    ["blocked", { app: "claude-code", state: "blocked" }, /Firstmate chat is blocked, not idle or done; nothing was sent/],
-    ["error", { app: "claude-code", state: "error" }, /Firstmate chat is error, not idle or done; nothing was sent/],
-    ["missing status", undefined, /Firstmate chat is unknown, not idle or done; nothing was sent/],
-    ["no agent state", { app: "claude-code" }, /Firstmate chat is unknown, not idle or done; nothing was sent/],
+    ["blocked", { app: "claude-code", state: "blocked" }, /Firstmate chat is blocked\. Nothing was sent/],
+    ["error", { app: "claude-code", state: "error" }, /Firstmate chat is error\. Nothing was sent/],
+    ["missing status", undefined, /Firstmate chat is unknown\. Nothing was sent/],
+    ["no agent state", { app: "claude-code" }, /Firstmate chat is unknown\. Nothing was sent/],
   ];
   for (const [label, status, pattern] of refused) {
     const app = await mountDecisions({ file, execHandler: withStatus(status) });
@@ -995,8 +1026,9 @@ test("FmDecisions surfaces refused, skipped, failed, and uncertain hc send resul
       pattern: /working, not idle.*nothing was typed/,
     },
     {
-      label: "blocked prompt",
-      reply: { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "blocked", message: "t-firstmate is blocked (permission)", hint: "typing would answer its dialog" } }) },
+      label: "blocked prompt after verifying a working terminal",
+      agentState: "working",
+      reply: { code: 9, stdout: "", stderr: JSON.stringify({ error: { kind: "blocked", message: "t-firstmate is blocked (permission)", hint: "typing would answer its dialog" } }) },
       pattern: /blocked \(permission\)/,
     },
     {
@@ -1010,13 +1042,25 @@ test("FmDecisions surfaces refused, skipped, failed, and uncertain hc send resul
       pattern: /did not start working; check Firstmate chat before retrying/,
     },
     {
+      label: "started false without a delivery turn while working",
+      agentState: "working",
+      reply: { code: 0, stdout: JSON.stringify({ status: "working", started: false }), stderr: "" },
+      pattern: /did not confirm delivery; check Firstmate chat before retrying/,
+    },
+    {
       label: "unexpected non-JSON stdout",
       reply: { code: 0, stdout: "ok?", stderr: "" },
       pattern: /unexpected response; check Firstmate chat before retrying/,
     },
   ];
 
-  for (const { label, reply, pattern } of failureCases) {
+  for (const { label, agentState = "done", reply, pattern } of failureCases) {
+    const mockTerminal = (cmd, args) => {
+      if (cmd === "hc" && args[0] === "get") {
+        return terminalWithStatus(args.at(-1), { app: "claude-code", state: agentState });
+      }
+      return undefined;
+    };
     // Preset option path: preserves selection, keeps popup open, single hc send attempt (no auto-retry).
     let sendCount = 0;
     const preset = await mountDecisions({
@@ -1026,7 +1070,7 @@ test("FmDecisions surfaces refused, skipped, failed, and uncertain hc send resul
           sendCount += 1;
           return reply;
         }
-        return undefined;
+        return mockTerminal(cmd, args);
       },
     });
     preset.press("1");
@@ -1048,7 +1092,7 @@ test("FmDecisions surfaces refused, skipped, failed, and uncertain hc send resul
           editorSendCount += 1;
           return reply;
         }
-        return undefined;
+        return mockTerminal(cmd, args);
       },
     });
     editor.press("1");

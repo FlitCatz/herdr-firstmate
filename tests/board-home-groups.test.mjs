@@ -274,28 +274,26 @@ const PRIMARIES = [
   { id: "cedar", label: "Cedar", path: CEDAR },
 ];
 
-test("legacy props.home and firstmate_home layouts keep the same cards, single inbox, and Groups controls", async () => {
-  for (const key of ["home", "firstmate_home"]) {
-    const notes = [];
-    const b = await mountBoard({
-      primaryProps: { [key]: HOME, snapshot_file: snapshotFile },
-      snapshot: makeSnapshot(HOME, [makeRecord()]),
-      exec: async (_cmd, args, opts) => {
-        if (args[1] === `${HOME}/bin/fm-inbox.sh` && args[2] === "note") {
-          notes.push([opts.cwd, args.at(-1)]);
-          return { code: 0, stdout: "{}", stderr: "" };
-        }
-        return { code: 1, stdout: "", stderr: "" };
-      },
-    });
-    assert.deepEqual(b.drawnCards(), ["sample-task"]);
-    assert.equal(b.text("home-tag-sample-task"), "Firstmate");
-    assert.match(b.text("kanban-home-toggle"), /Home.*All/);
-    assert.ok(!b.ids.includes("command-homes"));
-    b.click("cmd-bearings");
-    await new Promise(setImmediate);
-    assert.deepEqual(notes, [[HOME, "[Board request] Run /bearings"]]);
-  }
+test("legacy props.home layout keeps the same cards, single inbox, and Groups controls", async () => {
+  const notes = [];
+  const b = await mountBoard({
+    primaryProps: { home: HOME, snapshot_file: snapshotFile },
+    snapshot: makeSnapshot(HOME, [makeRecord()]),
+    exec: async (_cmd, args, opts) => {
+      if (args[1] === `${HOME}/bin/fm-inbox.sh` && args[2] === "note") {
+        notes.push([opts.cwd, args.at(-1)]);
+        return { code: 0, stdout: "{}", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  assert.deepEqual(b.drawnCards(), ["sample-task"]);
+  assert.equal(b.text("home-tag-sample-task"), "Firstmate");
+  assert.match(b.text("kanban-home-toggle"), /Home.*All/);
+  assert.ok(!b.ids.includes("command-homes"));
+  b.click("cmd-bearings");
+  await new Promise(setImmediate);
+  assert.deepEqual(notes, [[HOME, "[Board request] Run /bearings"]]);
 });
 
 test("configured primaries share Kanban and scope duplicate cards and watches by home", async () => {

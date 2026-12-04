@@ -30,7 +30,7 @@ Set `props.homes` on the `fm-board` block to show more than one primary home in 
 }
 ```
 
-With no valid entries, the Board reads its existing `props.home` (or `props.firstmate_home`). If you also use `fm-decisions`, keep the single `home` that popup uses in your layout.
+With no valid entries, the Board reads its existing `props.home`. If you also use `fm-decisions`, keep the single `home` that popup uses in your layout.
 
 - Each primary has its own snapshot and folder watches. A home with a missing or unreadable snapshot stays in the Home menu with an explanation. Its status appears separately from the other homes.
 - Kanban labels the cards and its Home filter scopes the columns and project counts. Today, NEXT MOVE, Focus, and Chains cover the configured primaries. Focus includes calls from other primaries while a Kanban home filter is selected. Dependencies and shared decision topics stay within the home that declared them. Each primary's registered secondmates appear as read-only cards in Kanban.

@@ -63,7 +63,7 @@ In Kanban, cards from the configured primary homes and their registered secondma
 
 Secondmate cards are read-only: they have no Ask icon, their decisions and options are plain text, `?` and Focus skip them, they show no `★ Blocks N →` badge, and their `← Waits on …` badge opens no chain; `Open worker`, Peek, the Live strip, `Files`, and PR links still work. Today, NEXT MOVE, Focus, the Dependency Inspector, Chains, project rows and colors, and project Files sources use the configured primary homes. In Focus the current Kanban home filter is lifted for primary cards.
 
-Kanban cards, folded ones too, show a home tag (`Firstmate` or the registered secondmate ID).
+Kanban cards, folded ones too, show a home tag (each configured primary's label, `Firstmate` for the legacy single home, or the registered secondmate ID).
 Cards show their project, priority when present, the task's state, and available detail.
 Firstmate's validation detail reads as short text such as `Validating: running`, `Waiting for a firstmate decision at review`, or `Checks passed · PR ready for review`, without run ids or the PR link, which the card shows separately, taking it from Firstmate's detail when the worker never reported one; other detail keeps Firstmate's own text without run ids, and shows the worker's last status text only when nothing else is left.
 The search still matches Firstmate's original detail text.

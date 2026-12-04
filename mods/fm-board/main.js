@@ -188,7 +188,7 @@ function isHeldWaitingCard(c) {
 function isWaitingGroupCard(c) {
   return isTodoLaterCard(c) || isHeldWaitingCard(c);
 }
-const home = () => normalizeHomePath(props()?.home) || normalizeHomePath(props()?.firstmate_home);
+const home = () => normalizeHomePath(props()?.home);
 // Fixed to Korea time, which has no daylight saving.
 function koreaTime(iso) {
   const ms = Date.parse(iso);
@@ -2406,7 +2406,7 @@ export default class FmBoard extends View {
         if (detail.code !== 0) continue;
         const terminal = JSON.parse(detail.stdout);
         if (terminal.state !== "live") continue;
-        if (terminal.foreground?.pid === holder || (this.primaries.length && terminal.pid === holder)) {
+        if (terminal.foreground?.pid === holder) {
           if (!this.primaries.length) return address;
           directMatches.push(address);
         }

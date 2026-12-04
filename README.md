@@ -1,6 +1,6 @@
 # Firstmate for Herdr
 
-A Herdr layout with a Firstmate task board, read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
+A Herdr layout with a Firstmate task board, independent chat-questions decision popup (`fm-decisions`), read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
 Requires Herdr 0.1.20 or later (for the `sheet-*` layout mods, layout options, and terminal `link_handlers`).
 It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools.
 The optional Projects remote lookup and the tests also need Python 3.
@@ -8,7 +8,7 @@ The optional Projects remote lookup and the tests also need Python 3.
 To add it using Herdr's sharing steps:
 
 1. Read [RECIPE.md](RECIPE.md) and the files first: the board runs programs, including Firstmate scripts and `hc`, and reads the Firstmate home, its registered local secondmate homes, and selected project folders outside the mod folder.
-2. Copy `layouts/firstmate.json` into your Herdr home's `layouts/` and the three `mods/` folders (`fm-board`, `fm-tabs`, `fm-md-viewer`) into its `mods/`, leaving the recipe, preview, and tests out.
+2. Copy `layouts/firstmate.json` into your Herdr home's `layouts/` and the four `mods/` folders (`fm-board`, `fm-decisions`, `fm-tabs`, `fm-md-viewer`) into its `mods/`, leaving the recipe, preview, and tests out.
    The layout's PR panel shows the separate [herdr-pr-viewer](https://github.com/FlitCatz/herdr-pr-viewer) mod: install it as its README says, or remove the `pr` block from the layout's panel stack if you do not want it (the tab bar's PR button only appears while that block exists).
    The default Herdr home is `~/.config/herdr-app`.
    Never overwrite a name: rename the incoming layout or mod and update its layout references and `mods/<name>/` asset paths if a name is taken.
@@ -41,6 +41,27 @@ The Board is reached through the separate leader-key mod (herdr-leader-keys): `C
   ]
 }
 ```
+
+### Chat questions decision popup (`fm-decisions`)
+
+`fm-decisions` is an independent List-first dialog overlay (720px wide, with no set height, so Herdr sizes it to its content in both list and detail views up to its 0.85 window-height dialog cap, and the list or detail body scrolls beyond it) for questions Main Firstmate is currently waiting on in chat, read from `<home>/state/chat-asks.json` (`fm-chat-asks.v1`). It does not show Board captain holds or the broader Waiting on you list. It adds a **Firstmate Chat Questions** command palette entry (`mod.open` with `{"name": "fm-decisions"}`).
+
+Installing the mod binds no key. To open it with `Cmd+K`, first check that your Herdr home's `keys.json` has no `cmd-k` entry in any section (Herdr 0.1.18's macOS defaults have none), then add this one entry to its `global` section yourself, without removing anything:
+
+```json
+"cmd-k": "mod.open:fm-decisions"
+```
+
+Pressing `Cmd+K` again closes the popup.
+
+- Opens to a numbered list preserving exact `state/chat-asks.json` file order and rendering each question's text, optional detail, options, optional recommended option, and optional `updated_at` date and time (KST) in the header. An absent or unusable `updated_at` only omits the header timestamp. A missing file or valid empty `asks` list shows `No question is waiting in chat`; an existing blank file, invalid JSON, or an unknown schema shows an error banner with no stale rows.
+- `1`–`9` (outside the free-text editor), `j`/`k` or `Down`/`Up` + `Enter`, or clicking a row opens its detail page; in detail view outside the free-text editor, plain single letters choose displayed options, except that options keyed `R`, `J`, or `K` need `Shift` plus that letter, `j`/`k` or `Down`/`Up` moves across options and `Write my own reply`, `Enter` submits the selected reply (or focuses the free-text editor when the written reply is empty; held `Enter` repeats are ignored), `Backspace` / `Left` or `← Chat questions` returns to the list, `r` refreshes, and `Esc` or `×` closes the dialog. Inside the free-text editor, `Enter` adds a newline, `Cmd+Enter` submits the reply, `Esc` closes, and all other typing stays in the editor.
+- Numbers are navigation only. A preset option (`[Chat answer] <id>: <key> <option label>`) or multiline free-text reply (`[Chat answer] <id>: <free text>`) goes directly to the verified Firstmate chat via `hc send --json -- <terminal> <text>`. The popup sends to a terminal that reports `idle`, `done`, or `working`. During an active turn, submitting a reply uses the chat box's normal queue. The status check happens before the send, and `hc send` still refuses blocked programs and waits for a person's unsent draft. Submission uses no clipboard operations or `--force` and does not resolve an ask or merge PRs.
+- A confirmed send closes the popup, including a reply submitted while the chat was working when `hc send` reports no new turn started. Unsent form choices live only while the popup is open, and reopening it before Firstmate records the answer still lists the question with no sent status. A question whose text or options changed opens as a fresh decision without any earlier choice or text.
+- Home resolution checks `props().home`, then the active layout's `fm-board` block `home` prop, then a blank public-safe `DEFAULT_HOME` constant in `mods/fm-decisions/main.js` that can be set locally when porting.
+- Before sending, the popup matches the configured home's session lock holder PID to a single live terminal using `hc ls`, `hc get`, and `ps` ancestry. It re-reads `state/chat-asks.json` and routes the reply strictly by the ask's `id`. It refuses unavailable or ambiguous terminals, blocked, error, or unknown agent states, invalid question files, changed or removed questions, and replies edited during preparation. Only one send runs at a time. A refusal, error, or unconfirmed send keeps the popup open, shows an error, and preserves the selection or free text. A reply submitted from the editor returns focus there if its question is still open. The popup never retries automatically.
+
+### Board focus and look
 
 When the Board or one of its inputs holds keyboard focus, `fm-board` outlines it with a 1px `accent` border (a full perimeter with radius `10` in gap-enabled and standalone layouts; in the Firstmate sheet with Pane gaps Off it uses the sheet background with no outer inset strip or enclosing inner section boxes, keeps square left corners with no second left stroke beside the sheet divider, and lights its 1px right edge with radius `10`), switching over its unfocused `border` outline with no layout shift. The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
 

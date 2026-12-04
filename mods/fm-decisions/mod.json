@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "title": "Chat Questions",
+  "overlay": {
+    "kind": "dialog",
+    "width": 720
+  },
+  "palette": [
+    {
+      "title": "Firstmate Chat Questions",
+      "command": "mod.open",
+      "args": {
+        "name": "fm-decisions"
+      },
+      "words": "decisions chat questions asks firstmate"
+    }
+  ]
+}

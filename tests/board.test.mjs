@@ -94,7 +94,7 @@ function geometry(items) {
 }
 
 // The Board with the fixture loaded, as Herdr would run it with the preview props.
-async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, terminals = [], focusedTarget = null, stubInsert = true, gitMapping = null } = {}) {
+async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, layoutChoices = {}, terminals = [], focusedTarget = null, stubInsert = true, gitMapping = null } = {}) {
   // The registry the Board reads; tests change it, then reload.
   const registry = { projects: projects ?? ["maple-workshop", "orchard-atlas"], fails: registryFails };
   const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
@@ -144,7 +144,7 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
     },
     run: (name, args) => { commands.push({ name, args }); },
     openOverlay: (spec) => { overlays.push(spec); return `overlay-${overlays.length}`; },
-    layout: () => rootLayout, setShared: (key, value) => { sharedSet.push({ key, value }); },
+    layout: () => rootLayout, layoutOptions: () => layoutChoices, setShared: (key, value) => { sharedSet.push({ key, value }); },
     appHome: () => "/fictional/herdr-home",
     localStorage: store,
     readTextFile: async (file) => {
@@ -1770,7 +1770,7 @@ test("refresh bounds exec timeouts, clears loading after deadline, ignores stale
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     FolderViewer: class { constructor() { this.root = null; } close() { this.root = null; } },
     props: () => ({ home: HOME, collapsed: [] }), checking: () => false,
-    theme: () => theme, settings: () => ({ font_size: 14 }), terminals: () => [], focused: () => null, run() {},
+    theme: () => theme, settings: () => ({ font_size: 14 }), terminals: () => [], focused: () => null, run() {}, layout: () => null, layoutOptions: () => ({}),
     localStorage: { getItem: () => null, setItem() {} },
     readTextFile: async (file) => {
       if (file === `${HOME}/data/projects.md`) return "- maple-workshop - Fictional project.\n";
@@ -3860,6 +3860,10 @@ test("Chains Enter on an Independent drawer card opens chain-detail and Escape c
   assert.deepEqual(JSON.parse(JSON.stringify(b.commands.filter((c) => c.name === "pane.focus"))), [{ name: "pane.focus", args: { terminal: "t3" } }]);
 });
 
+const firstmateLayout = JSON.parse(await readFile(new URL("layouts/firstmate.json", root), "utf8"));
+const JOINED_RADII = { tl: 0, tr: 10, br: 10, bl: 0 };
+const ROUNDED_RADII = { tl: 10, tr: 10, br: 10, bl: 10 };
+
 function frameRadii(calls) {
   const radii = { tl: 0, tr: 0, br: 0, bl: 0 };
   for (const [fn, v] of calls) {
@@ -3876,9 +3880,9 @@ function frameRadii(calls) {
   return radii;
 }
 
-test("Board panel-frame keeps left corners square, rounds right corners to 10, and switches 1px border to accent without layout shift when focused", async () => {
+test("Board panel-frame in the Firstmate sheet with Pane gaps Off keeps left corners square, rounds right corners to 10, and switches 1px border to accent without layout shift when focused", async () => {
   const theme = { accent: "#1f62d0", border: "#dddddd", canvas: "#f7f7f7" };
-  const b = await board({ theme });
+  const b = await board({ theme, rootLayout: firstmateLayout, layoutChoices: { pane_gaps: "off" } });
   b.view.size = { width: 1280, height: 800 };
   b.redraw();
   const frameCalls = () => b.items.find((x) => x.id === "panel-frame").calls;
@@ -3888,7 +3892,7 @@ test("Board panel-frame keeps left corners square, rounds right corners to 10, a
     color: frameCalls().findLast((c) => c[0] === "border_color")?.[1],
   });
 
-  const expectedRadii = { tl: 0, tr: 10, br: 10, bl: 0 };
+  const expectedRadii = JOINED_RADII;
   assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.border });
   b.sendCommand("focus");
   assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.accent });
@@ -3908,6 +3912,28 @@ test("Board panel-frame keeps left corners square, rounds right corners to 10, a
   const frame = b.items.find((x) => x.id === "panel-frame");
   assert.ok(frame.childIds.includes("root") && frame.childIds.includes("inspector-wrap"));
   assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.accent });
+});
+
+test("Board panel-frame keeps all four corners rounded to 10 inside each Pane gaps preset and outside the joined sheet, with the same focus border", async () => {
+  const theme = { accent: "#1f62d0", border: "#dddddd", canvas: "#f7f7f7" };
+  const cases = [
+    ...["4", "8", "12"].map((gaps) => ({ rootLayout: firstmateLayout, layoutChoices: { pane_gaps: gaps } })),
+    { rootLayout: null, layoutChoices: {} },
+    { rootLayout: { id: "root", type: "row", children: [{ id: "board", type: "block", content: { mod: "fm-board" } }] }, layoutChoices: {} },
+  ];
+  for (const { rootLayout, layoutChoices } of cases) {
+    const b = await board({ theme, rootLayout, layoutChoices });
+    b.view.size = { width: 1280, height: 800 };
+    b.redraw();
+    const frameState = () => {
+      const calls = b.items.find((x) => x.id === "panel-frame").calls;
+      return { width: calls.findLast((c) => c[0] === "border")?.[1], radii: frameRadii(calls), color: calls.findLast((c) => c[0] === "border_color")?.[1] };
+    };
+    const label = JSON.stringify(layoutChoices) + (rootLayout === firstmateLayout ? " firstmate" : " other layout");
+    assert.deepEqual(frameState(), { width: 1, radii: ROUNDED_RADII, color: theme.border }, label);
+    b.sendCommand("focus");
+    assert.deepEqual(frameState(), { width: 1, radii: ROUNDED_RADII, color: theme.accent }, label);
+  }
 });
 
 test("Board panel-frame schedules a next-frame redraw on mouse_down_out while focused so clicking away clears the accent border", async () => {
@@ -4675,9 +4701,9 @@ test("right-clicking a Projects Terminal button opens a popup menu for Split Ver
   assert.ok(!b.ids.includes("terminal-menu-maple-workshop"));
 });
 
-test("Board panel-frame squares top-left and bottom-left corners across home-required, split viewer, and Chains views", async () => {
+test("Board panel-frame in the Firstmate sheet with Pane gaps Off squares top-left and bottom-left corners across home-required, split viewer, and Chains views", async () => {
   const theme = { accent: "#1f62d0", border: "#dddddd", canvas: "#f7f7f7" };
-  const expectedRadii = { tl: 0, tr: 10, br: 10, bl: 0 };
+  const expectedRadii = JOINED_RADII;
 
   // Home-required placeholder wraps in the same panel-frame geometry.
   const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
@@ -4697,7 +4723,7 @@ test("Board panel-frame squares top-left and bottom-left corners across home-req
     props: () => ({ home: "" }),
     checking: () => true, theme: () => theme, settings: () => ({ font_size: 14 }),
     terminals: () => [], focused: () => null, nextCommand: () => Promise.resolve(null),
-    run() {}, openOverlay: () => "o1", layout: () => null, setShared() {}, appHome: () => "/fictional/herdr-home",
+    run() {}, openOverlay: () => "o1", layout: () => firstmateLayout, layoutOptions: () => ({ pane_gaps: "off" }), setShared() {}, appHome: () => "/fictional/herdr-home",
     localStorage: { getItem: () => null, setItem() {} },
     readTextFile: async () => null, watchFolder: () => ({ cancel() {} }), exec: async () => ({ code: 1, stdout: "", stderr: "" }),
     pickFolder: async () => null,
@@ -4709,7 +4735,7 @@ test("Board panel-frame squares top-left and bottom-left corners across home-req
   assert.equal(missingHomeFrame.calls.findLast((c) => c[0] === "border")?.[1], 1);
 
   // Split Files viewer and Chains mode keep square left corners and radius-10 right corners.
-  const b = await board({ theme });
+  const b = await board({ theme, rootLayout: firstmateLayout, layoutChoices: { pane_gaps: "off" } });
   b.view.size = { width: 1280, height: 800 };
   b.click("view-mode-chains");
   assert.deepEqual(frameRadii(b.items.find((x) => x.id === "panel-frame").calls), expectedRadii);

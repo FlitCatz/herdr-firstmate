@@ -8,7 +8,7 @@
 // installation and operational home; the other props support preview fixtures.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, h_resizable, resizable_panel, ScrollHandle, Popover } from "gpui-base";
-import { exec, pickFolder, props, readTextFile, watchFolder, theme, settings, run, focused, terminals, checking, appHome, layout, setShared, nextCommand } from "herdr";
+import { exec, pickFolder, props, readTextFile, watchFolder, theme, settings, run, focused, terminals, checking, appHome, layout, layoutOptions, setShared, nextCommand } from "herdr";
 import { FolderViewer } from "./viewer.js";
 import { readProjectGit } from "./project-git.js";
 
@@ -206,6 +206,28 @@ function findNode(node, id) {
     if (found) return found;
   }
   return null;
+}
+// The nodes from the layout root down to the first block showing this mod, or null.
+function modPath(node, mod) {
+  if (node?.content?.mod === mod) return [node];
+  for (const child of node?.children ?? []) {
+    const found = modPath(child, mod);
+    if (found) return [node, ...found];
+  }
+  return null;
+}
+// Whether the Board's panel joins the sheet at a divider, as in the Firstmate sheet with Pane gaps
+// Off. The chosen pane_gaps preset patches the layout: it drops the sheet divider and rounds the
+// panel's own corners, so the nearest ancestor with a divider or corners decides.
+function joinsSheetDivider(root, options) {
+  const gaps = root?.options?.pane_gaps;
+  const patches = gaps?.set?.[options?.pane_gaps ?? gaps?.default] ?? {};
+  for (const node of (modPath(root, "fm-board") ?? []).slice(0, -1).reverse()) {
+    const look = { ...node, ...patches[node.id] };
+    if (look.divider) return true;
+    if (look.corners) return false;
+  }
+  return false;
 }
 // The Korea-time date (YYYY-MM-DD) of a moment, the calendar the backlog's done dates use.
 /** @param {number} ms */
@@ -4787,13 +4809,17 @@ export default class FmBoard extends View {
     return this.keys.is_focused() || this.focusedInputs.size > 0;
   }
 
-  // Matches the sheet panel's square left edge and 10 px right corners so focus changes border color without layout shift.
+  // A 1px perimeter whose color follows focus without layout shift. Its corners are rounded 10 px
+  // inside a rounded wrapper; where the panel joins the sheet divider its left corners are square
+  // like the bare Files and Changes panels.
   panelFrame(el, t) {
     const focused = this.panelFocused();
+    const joined = joinsSheetDivider(layout(), layoutOptions());
     // gpui-kit offers no blur event on a FocusHandle; mouse_down_out and panel key_down can fire
     // before focus finishes leaving, so defer one tick to redraw with the updated panelFocused().
     const deferRedraw = (_e, cx) => { cx.timer.after(0, (later) => later.notify()); };
-    return v_flex().id("panel-frame").size_full().min_h(0).rounded_r(10).overflow_hidden().bg(t.canvas)
+    return v_flex().id("panel-frame").size_full().min_h(0)
+      .when(joined, (frame) => frame.rounded_r(10)).when(!joined, (frame) => frame.rounded(10)).overflow_hidden().bg(t.canvas)
       .border(1).border_color(focused ? t.accent : t.border)
       .when(focused, (frame) => frame
         .on_mouse_down_out(deferRedraw)

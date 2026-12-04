@@ -106,7 +106,7 @@ async function mountBoard({ projects = ["maple-workshop", "orchard-atlas"], stor
     focused: () => null,
     nextCommand: () => Promise.resolve(null),
     run: () => {},
-    layout: () => null,
+    layout: () => null, layoutOptions: () => ({}),
     setShared: () => {},
     appHome: () => "/fictional/herdr-home",
     localStorage: store,

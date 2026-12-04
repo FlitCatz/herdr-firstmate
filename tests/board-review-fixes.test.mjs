@@ -394,7 +394,7 @@ async function createBoard({ exec = async () => ({ code: 1, stdout: "", stderr: 
     nextCommand: () => Promise.resolve(null),
     run: (name, args) => { commands.push({ name, args }); },
     openOverlay: () => "overlay-1",
-    layout: () => rootLayout,
+    layout: () => rootLayout, layoutOptions: () => ({}),
     setShared: (key, value) => { sharedSet.push({ key, value }); },
     appHome: () => "/fictional/herdr-home",
     localStorage: store,

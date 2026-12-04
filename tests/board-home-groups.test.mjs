@@ -103,6 +103,10 @@ function makeSnapshot(homePath, records = [], tasks = [], extra = {}) {
   };
 }
 
+function scriptAt(args, script) {
+  return args.findIndex((arg) => arg.endsWith(`/bin/${script}`));
+}
+
 async function mountBoard({
   projects = ["maple-workshop", "orchard-atlas"],
   secondmatesMd = null,
@@ -113,6 +117,11 @@ async function mountBoard({
   terminals = [],
   exec = async () => ({ code: 1, stdout: "", stderr: "" }),
   hung = [],
+  primaryProps = { home: HOME, snapshot_file: snapshotFile },
+  files = {},
+  watch = () => new Promise(() => {}),
+  useTerminalRouting = false,
+  projectGit = async () => new Map(),
 } = {}) {
   const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
     .replace(/^import .*;$/gm, "").replace("export default class FmBoard", "class FmBoard");
@@ -154,11 +163,15 @@ async function mountBoard({
         return handle;
       },
     },
-    FolderViewer: class { constructor() { this.root = null; } close() { this.root = null; } },
-    readProjectGit: async () => new Map(),
+    FolderViewer: class {
+      constructor() { this.root = null; }
+      close() { this.root = null; }
+      target(path) { this.root = path; }
+      render(_theme, _font, sources) { return element().id("test-viewer").children(sources.map((source) => source.path)); }
+    },
+    readProjectGit: projectGit,
     props: () => ({
-      home: HOME,
-      snapshot_file: snapshotFile,
+      ...primaryProps,
       collapsed: [],
       ui,
     }),
@@ -174,6 +187,7 @@ async function mountBoard({
     appHome: () => "/fictional/herdr-home",
     localStorage: store,
     readTextFile: async (file) => {
+      if (Object.hasOwn(files, file)) return files[file];
       if (file === snapshotFile) return JSON.stringify(state.snapshot);
       if (file === `${HOME}/data/projects.md`) {
         return projects.map((name) => `- ${name} - Fictional project.\n`).join("");
@@ -195,7 +209,7 @@ async function mountBoard({
       if (!snap || snap.error) return { code: 1, stdout: "", stderr: snap?.error ?? `Home folder not found: ${args[3]}` };
       return { code: 0, stdout: JSON.stringify(snap), stderr: "" };
     },
-    watchFolder: () => new Promise(() => {}),
+    watchFolder: watch,
     pickFolder: async () => null,
   };
   const ctx = vm.runInNewContext(
@@ -203,9 +217,14 @@ async function mountBoard({
     scope,
   );
   const view = new ctx.FmBoard();
-  view.insertCardText = (text) => { drafts.push(text); };
+  const draftHomes = [];
+  if (useTerminalRouting) {
+    view.pasteToFirstmate = async (terminal, text) => { drafts.push({ terminal, text }); };
+  } else {
+    view.insertCardText = (text, _cx, primary) => { drafts.push(text); draftHomes.push(primary?.homePath ?? HOME); };
+  }
   view.init({}, cx);
-  if (hung.length) for (let i = 0; i < 50; i++) await Promise.resolve();
+  if (hung.length || !primaryProps.snapshot_file) await new Promise(setImmediate);
   else for (let i = 0; i < pending.length; i++) await pending[i];
   assert.equal(view.error, null);
   let tree = view.render(cx);
@@ -238,7 +257,7 @@ async function mountBoard({
     return redraw();
   };
   return {
-    ...ctx, view, store, cx, redraw, click, keyDown, reload, timers, scrolled, drafts,
+    ...ctx, view, store, cx, redraw, click, keyDown, reload, timers, scrolled, drafts, draftHomes,
     get items() { return items; },
     get ids() { return items.map((x) => x.id); },
     item: (id) => items.find((x) => x.id === id),
@@ -247,6 +266,240 @@ async function mountBoard({
     tabIds: () => items.find((x) => x.id === "kanban-project-tabs")?.childIds ?? [],
   };
 }
+
+const MAPLE = "/fictional/primaries/maple";
+const CEDAR = "/fictional/primaries/cedar";
+const PRIMARIES = [
+  { id: "maple", label: "Maple", path: MAPLE },
+  { id: "cedar", label: "Cedar", path: CEDAR },
+];
+
+test("legacy props.home and firstmate_home layouts keep the same cards, single inbox, and Groups controls", async () => {
+  for (const key of ["home", "firstmate_home"]) {
+    const notes = [];
+    const b = await mountBoard({
+      primaryProps: { [key]: HOME, snapshot_file: snapshotFile },
+      snapshot: makeSnapshot(HOME, [makeRecord()]),
+      exec: async (_cmd, args, opts) => {
+        if (args[1] === `${HOME}/bin/fm-inbox.sh` && args[2] === "note") {
+          notes.push([opts.cwd, args.at(-1)]);
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    });
+    assert.deepEqual(b.drawnCards(), ["sample-task"]);
+    assert.equal(b.text("home-tag-sample-task"), "Firstmate");
+    assert.match(b.text("kanban-home-toggle"), /Home.*All/);
+    assert.ok(!b.ids.includes("command-homes"));
+    b.click("cmd-bearings");
+    await new Promise(setImmediate);
+    assert.deepEqual(notes, [[HOME, "[Board request] Run /bearings"]]);
+  }
+});
+
+test("configured primaries share Kanban and scope duplicate cards and watches by home", async () => {
+  const reads = [], watched = [];
+  const b = await mountBoard({
+    primaryProps: { homes: PRIMARIES },
+    files: { [`${MAPLE}/data/projects.md`]: "", [`${CEDAR}/data/projects.md`]: "" },
+    watch: (path) => { watched.push(path); return new Promise(() => {}); },
+    exec: async (_command, args, opts) => {
+      if (scriptAt(args, "fm-fleet-snapshot.sh") < 0) return { code: 1, stdout: "", stderr: "" };
+      reads.push(opts.cwd);
+      return { code: 0, stdout: JSON.stringify(makeSnapshot(opts.cwd, [
+        makeRecord({ id: "shared-id", title: opts.cwd === MAPLE ? "Maple work" : "Cedar work" }),
+      ])) };
+    },
+  });
+  assert.deepEqual(reads.sort(), [CEDAR, MAPLE]);
+  assert.deepEqual(watched.sort(), [`${CEDAR}/data`, `${CEDAR}/state`, `${MAPLE}/data`, `${MAPLE}/state`]);
+  assert.deepEqual(b.drawnCards().sort(), ["home:cedar:shared-id", "home:maple:shared-id"]);
+  assert.equal(b.text("home-tag-home:maple:shared-id"), "Maple");
+  b.click("kanban-home-toggle");
+  b.click("kanban-home-option-home:cedar");
+  assert.deepEqual(b.drawnCards(), ["home:cedar:shared-id"]);
+});
+
+test("a bad primary shows its own error while a watch can still refresh the other primary", async () => {
+  for (const failure of ["missing", "corrupt"]) {
+    const reads = [];
+    const changes = new Map();
+    let title = "Original Cedar work";
+    const b = await mountBoard({
+      primaryProps: { homes: PRIMARIES },
+      files: { [`${CEDAR}/data/projects.md`]: "" },
+      watch: (path) => new Promise((resolve) => changes.set(path, resolve)),
+      exec: async (_command, args, opts) => {
+        if (scriptAt(args, "fm-fleet-snapshot.sh") < 0) return { code: 1, stdout: "", stderr: "" };
+        reads.push(opts.cwd);
+        if (opts.cwd === MAPLE) return failure === "missing"
+          ? { code: 1, stdout: "", stderr: "Snapshot not found" }
+          : { code: 0, stdout: "broken JSON", stderr: "" };
+        return { code: 0, stdout: JSON.stringify(makeSnapshot(CEDAR, [makeRecord({ title })])) };
+      },
+    });
+    b.click("kanban-home-toggle");
+    assert.equal(b.text("kanban-home-state-home:maple"), "Unavailable");
+    assert.match(b.text("card-home:cedar:sample-task"), /Original Cedar work/);
+    b.click("kanban-home-option-home:maple");
+    assert.match(b.text("kanban-home-unavailable"), /Maple home files are unavailable/);
+    b.click("kanban-home-show-all");
+    title = "Updated Cedar work";
+    changes.get(`${CEDAR}/data`)();
+    await new Promise(setImmediate);
+    for (const timer of b.timers.filter((t) => !t.cancelled && t.ms <= 2000)) timer.fn(b.cx);
+    await new Promise(setImmediate);
+    b.redraw();
+    assert.match(b.text("card-home:cedar:sample-task"), /Updated Cedar work/);
+    assert.deepEqual(reads, [MAPLE, CEDAR, CEDAR]);
+  }
+});
+
+test("Focus answers identical topic holds separately and Chains keeps their blockers within each primary", async () => {
+  const b = await mountBoard({
+    primaryProps: { homes: PRIMARIES },
+    files: { [`${MAPLE}/data/projects.md`]: "", [`${CEDAR}/data/projects.md`]: "" },
+    exec: async (_command, args, opts) => {
+      if (scriptAt(args, "fm-fleet-snapshot.sh") < 0) return { code: 1, stdout: "", stderr: "" };
+      return { code: 0, stdout: JSON.stringify(makeSnapshot(opts.cwd, [
+        makeRecord({ id: "root", title: "Prerequisite" }),
+        makeRecord({ id: "held", title: "Decision", hold_kind: "captain", hold_bucket: "live",
+          hold_reason: "[topic=shared] Pick one? | A: Keep | B: Change | Recommended: A",
+          unresolved_blocker_ids: ["root"] }),
+      ])) };
+    },
+  });
+  b.click("kanban-home-toggle");
+  b.click("kanban-home-option-home:maple");
+  b.click("focus-toggle");
+  b.keyDown("root", "enter");
+  b.keyDown("root", "j");
+  b.keyDown("root", "enter");
+  assert.deepEqual(b.draftHomes, [MAPLE, CEDAR]);
+  assert.ok(b.drafts.every((draft) => /^\[Board answer\] held:/.test(draft)));
+  b.keyDown("root", "f");
+  b.click("view-mode-chains");
+  for (const id of ["maple", "cedar"]) {
+    assert.ok(b.ids.includes(`chain-node-home:${id}:root`));
+    assert.ok(b.ids.includes(`chain-node-home:${id}:held`));
+  }
+  b.click("chain-node-home:cedar:held");
+  assert.match(b.text("chain-detail"), /Cedar/);
+});
+
+test("card drafts and commands use only the verified target home's terminal", async () => {
+  let cedarLive = true;
+  const sends = [], notes = [];
+  const b = await mountBoard({
+    primaryProps: { homes: PRIMARIES },
+    useTerminalRouting: true,
+    files: { [`${MAPLE}/data/projects.md`]: "", [`${CEDAR}/data/projects.md`]: "" },
+    exec: async (command, args, opts) => {
+      const ok = (value) => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+      if (scriptAt(args, "fm-fleet-snapshot.sh") >= 0) return ok(makeSnapshot(opts.cwd, [
+        makeRecord({ id: "same", hold_kind: "captain", hold_bucket: "live", hold_reason: "Pick a date | A: Today" }),
+      ]));
+      const inbox = scriptAt(args, "fm-inbox.sh");
+      if (inbox >= 0) {
+        if (args[inbox + 1] === "ready") return ok({ lock: { state: "held", live_harness: true, pid: opts.cwd === MAPLE ? 501 : 502 } });
+        if (args[inbox + 1] === "note") notes.push(opts.cwd);
+      }
+      if (command === "hc" && args[0] === "ls") return ok({ terminals: [
+        { address: "t-maple", state: "live" },
+        ...(cedarLive ? [{ address: "t-cedar", state: "live" }] : []),
+      ] });
+      if (command === "hc" && args[0] === "get") return ok({ state: "live", foreground: { pid: args.includes("t-maple") ? 501 : 502 } });
+      if (command === "hc" && args[0] === "send") { sends.push(args); return ok({}); }
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  b.click("opt-card:home:cedar:same-A");
+  await new Promise(setImmediate);
+  assert.deepEqual(b.drafts, [{ terminal: "t-cedar", text: "[Board answer] same: A (Today) " }]);
+  b.click("ask-card-card:home:maple:same");
+  await new Promise(setImmediate);
+  assert.equal(b.drafts[1]?.terminal, "t-maple");
+  b.click("command-home-home:cedar");
+  b.click("cmd-bearings");
+  await new Promise(setImmediate);
+  assert.equal(sends.length, 1);
+  assert.ok(sends[0].includes("t-cedar"));
+  assert.ok(sends[0].includes("/bearings"));
+  cedarLive = false;
+  b.click("opt-card:home:cedar:same-A");
+  b.click("cmd-bearings");
+  await new Promise(setImmediate);
+  b.redraw();
+  assert.equal(b.drafts.length, 2);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(notes, []);
+  assert.match(b.text("board-status"), /Could not find the Firstmate terminal for Cedar/);
+});
+
+test("projects, Git counts, Checks, and inbox writes stay with the owning primary", async () => {
+  const gitHomes = [], notes = [];
+  const b = await mountBoard({
+    primaryProps: { homes: PRIMARIES },
+    ui: { bottomTab: "projects" },
+    files: {
+      [`${MAPLE}/data/projects.md`]: "- maple-workshop - First registry",
+      [`${CEDAR}/data/projects.md`]: "- maple-workshop - Second registry",
+      [`${CEDAR}/state/.watch.lock/pid`]: "722",
+    },
+    projectGit: async (_exec, _read, path, names, projects) => {
+      gitHomes.push([path, ...names, projects]);
+      return new Map([["maple-workshop", { ahead: path === MAPLE ? 1 : 2, behind: 0, dirty: 0 }]]);
+    },
+    exec: async (command, args, opts) => {
+      const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+      if (scriptAt(args, "fm-fleet-snapshot.sh") >= 0) return ok(JSON.stringify(makeSnapshot(opts.cwd)));
+      const inbox = scriptAt(args, "fm-inbox.sh");
+      if (inbox >= 0) {
+        if (args[inbox + 1] === "note") { notes.push([opts.cwd, args[inbox], args.at(-1), args.slice(0, inbox)]); return ok("{}"); }
+        return ok("{}");
+      }
+      if (command === "ps" && args.includes("722")) return ok("722 02:00");
+      if (args[2] === "checks") return ok(`check\0${args[3].startsWith(MAPLE) ? "maple-sweep" : "cedar-sweep"}\0`);
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  assert.deepEqual(gitHomes.sort(), [
+    [CEDAR, "maple-workshop", `${CEDAR}/projects`], [MAPLE, "maple-workshop", `${MAPLE}/projects`],
+  ]);
+  assert.match(b.text("project-home:maple:maple-workshop"), /Maple/);
+  assert.match(b.text("project-home:cedar:maple-workshop"), /Cedar/);
+  assert.match(b.text("project-git-home:maple:maple-workshop"), /↑1/);
+  assert.match(b.text("project-git-home:cedar:maple-workshop"), /↑2/);
+  b.click("files-home:cedar:maple-workshop");
+  assert.equal(b.text("test-viewer"), `${CEDAR}/projects/maple-workshop`);
+  b.click("project-home:cedar:maple-workshop");
+  b.click("rm-home:cedar:maple-workshop");
+  b.click("rm-yes-home:cedar:maple-workshop");
+  b.click("add-open");
+  b.click("add-home-home:maple");
+  b.view.source.set_value("https://example.invalid/owner/test.git");
+  b.click("add-send");
+  await new Promise(setImmediate);
+  b.redraw();
+  assert.deepEqual(notes.map(([cwd, script]) => [cwd, script]), [
+    [CEDAR, `${CEDAR}/bin/fm-inbox.sh`], [MAPLE, `${MAPLE}/bin/fm-inbox.sh`],
+  ]);
+  assert.match(notes[0][2], /Remove project.*maple-workshop/);
+  assert.match(notes[1][2], /Add project.*example\.invalid/);
+  for (const [cwd, , , bindings] of notes) {
+    assert.ok(bindings.includes(`FM_HOME=${cwd}`));
+    for (const field of ["FM_STATE_OVERRIDE", "FM_CONFIG_OVERRIDE", "FM_DATA_OVERRIDE"]) {
+      const unset = bindings.indexOf(field);
+      assert.ok(unset > 0 && bindings[unset - 1] === "-u", `${field} must not redirect this request`);
+    }
+  }
+  assert.match(b.text("home:cedar:board-status"), /Watcher 2m/);
+  assert.match(b.text("home:maple:board-status"), /No watcher/);
+  b.click("bottom-tab-checks");
+  assert.match(b.text("home:maple:checks-section"), /Maple.*maple-sweep/);
+  assert.match(b.text("home:cedar:checks-section"), /Cedar.*cedar-sweep/);
+});
 
 test("parseSecondmates extracts local, remote, and malformed routes from data/secondmates.md", async () => {
   const b = await mountBoard();

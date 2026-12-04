@@ -167,7 +167,7 @@ function collectNodes(tree) {
     if (kid === null || kid === undefined) return "";
     if (typeof kid !== "object") return String(kid);
     const { tag, arg, id, click, kids, calls } = kid.node;
-    const entry = { tag, arg, id, click, calls, text: "" };
+    const entry = { tag, arg, id, click, calls, kids, text: "" };
     out.push(entry);
     entry.text = kids.map(walk).filter(Boolean).join(" ");
     return entry.text;
@@ -527,6 +527,55 @@ test("fm-tabs keeps panel buttons and active-tab affordances in a narrow Windows
       t.redraw().some((n) => n.calls.some((c) => c[0] === "bg" && c[1] === dotColor)),
       `squeezed active tab keeps the ${status} status dot`,
     );
+  }
+});
+
+function renderedWidth(kid) {
+  if (!kid || typeof kid !== "object") return 0;
+  const { calls, kids } = kid.node;
+  return calls.find((c) => c[0] === "size")?.[1] ?? kids.reduce((sum, k) => sum + renderedWidth(k), 0);
+}
+
+test("fm-tabs never caps the active tab below its icon, marks and close button on narrow or compact rows", async () => {
+  const rootLayout = await loadRealLayout();
+  const paneList = [{
+    pane: "p1",
+    tab: "t1",
+    terminal: "term1",
+    title: "claude",
+    program: { name: "Claude", key: "claude", icon: "icons/claude.svg", tint: true, agent: true },
+  }];
+  const statusFor = (status) => [{
+    id: "s1",
+    active: true,
+    tabs: [
+      { id: "t1", name: "A long agent conversation title", named: true, active: true, zoomed: true, status },
+      { id: "t2", name: "Shell", named: true, active: false, zoomed: false, status: null },
+    ],
+  }];
+  const t = await mountFmTabs({ rootLayout, spaceList: statusFor("working"), paneList, platform: "windows", windowButtons: true });
+  const fit = () => {
+    const tab = t.byId("tab-t1");
+    const call = (name) => tab.calls.find((c) => c[0] === name)?.[1];
+    const need = 2 * call("px") + tab.kids.reduce((sum, k) => sum + renderedWidth(k), 0) + (tab.kids.length - 1) * call("gap");
+    return { cap: call("max_w"), need };
+  };
+
+  // Windows caption buttons beside a 268px sidebar: 340 squeezes the active tab, 230 also makes the row compact.
+  for (const width of [372, 340, 230, 120]) {
+    t.setSpaces(statusFor("working"));
+    t.resizeRow(width);
+    const working = fit();
+    // 4px padding each side, 14px icon, 12px zoom, spinner and close, and four 4px gaps around the name.
+    assert.ok(working.need >= 74, `row ${width}: squeezed tab still lays out its icon, zoom, spinner and close`);
+    assert.ok(working.cap >= working.need, `row ${width}: cap ${working.cap} leaves room for ${working.need}px of tab chrome`);
+    for (const status of ["blocked", "done", null]) {
+      t.setSpaces(statusFor(status));
+      t.redraw();
+      const { cap, need } = fit();
+      assert.ok(cap >= need, `row ${width} (${status}): cap ${cap} leaves room for ${need}px of tab chrome`);
+    }
+    assert.ok(t.byId("close-t1"), `row ${width}: active tab keeps its close button`);
   }
 });
 

@@ -304,11 +304,15 @@ export default class Tabs extends View {
       const programSheet = c.active && sheetColor;
       const ink = c.active ? sheetInk ?? t.foreground : t.muted;
       const squeeze = c.active && narrowTab;
-      const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
+      const pad = squeeze ? 4 : 13, gap = squeeze ? 4 : 7;
+      // Only the name gives way to a narrow row: the icon, marks and close keep their room and the strip scrolls instead.
+      const marks = [program?.icon && 14, c.zoomed && 12, c.status === "working" ? 12 : (c.status === "blocked" || c.status === "done") && 6, 12].filter(Boolean);
+      const minWidth = 2 * pad + marks.reduce((sum, width) => sum + width, 0) + marks.length * gap;
+      const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(pad).gap(gap).rounded_t(9).items_center().flex_none().text_size(12.5)
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, (el) => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
         .when(c.active, (el) => el.bg(sheetColor ?? t.background).font_medium()
-          .when(Number.isFinite(tabWidth), (tabEl) => tabEl.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
+          .when(Number.isFinite(tabWidth), (tabEl) => tabEl.max_w(Math.max(minWidth, tabWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, (el) => el.hover((s) => s.bg(t.hover)))
         .text_color(ink)
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })

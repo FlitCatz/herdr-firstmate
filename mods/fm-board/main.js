@@ -4,7 +4,7 @@
 // only sends a note through fm-inbox.sh, and firstmate does the work under its
 // project-management procedure. The Command buttons type their slash command
 // into the open firstmate terminal through hc.
-// props: { home, snapshot_file?, collapsed?, ui? }. home is the firstmate
+// props: { homes?, home?, snapshot_file?, collapsed?, ui? }. home is the legacy firstmate
 // installation and operational home; the other props support preview fixtures.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, h_resizable, resizable_panel, ScrollHandle, Popover } from "gpui-base";
@@ -107,6 +107,12 @@ const CHECKS_SCRIPT = [
 ].join("\n");
 // Tells a registry that does not exist (exit 1) from one that could not be read.
 const REGISTRY_EXISTS_SCRIPT = '[ -d "$1" ] && [ -x "$1" ] || exit 2; [ -e "$1/secondmates.md" ] || [ -L "$1/secondmates.md" ]';
+// These overrides can point at the home that launched Herdr. Each configured home
+// uses its own defaults for these paths.
+const HOME_PATH_OVERRIDES = [
+  "FM_ROOT_OVERRIDE", "FM_STATE_OVERRIDE", "FM_DATA_OVERRIDE", "FM_CONFIG_OVERRIDE", "FM_PROJECTS_OVERRIDE",
+  "FM_CREW_STATE_META_OVERRIDE", "FM_CREW_STATE_STATUS_OVERRIDE",
+].flatMap((name) => ["-u", name]);
 // Preflight and snapshot for a registered local secondmate home.
 // Verifies the declared home folder and its operational files are readable before invoking
 // the main home's fm-fleet-snapshot.sh for that mate. The mate's workers are labeled from its own
@@ -182,7 +188,7 @@ function isHeldWaitingCard(c) {
 function isWaitingGroupCard(c) {
   return isTodoLaterCard(c) || isHeldWaitingCard(c);
 }
-const home = () => typeof props()?.home === "string" ? props().home.trim().replace(/(.)\/+$/, "$1") : "";
+const home = () => normalizeHomePath(props()?.home);
 // Fixed to Korea time, which has no daylight saving.
 function koreaTime(iso) {
   const ms = Date.parse(iso);
@@ -327,19 +333,39 @@ function normalizeHomePath(raw) {
   return raw.trim().replace(/(.)\/+$/, "$1");
 }
 
+function configuredPrimaries(entries) {
+  if (!Array.isArray(entries) || !entries.length) return [];
+  const ids = new Set();
+  const paths = new Set();
+  const homes = [];
+  for (const entry of entries) {
+    const { id, label, path } = entry ?? {};
+    const homePath = normalizeHomePath(path);
+    if (typeof id !== "string" || !/^[A-Za-z0-9._-]+$/.test(id) || ids.has(id)
+      || typeof label !== "string" || !label.trim() || !homePath.startsWith("/")
+      || /[\u0000-\u001f\u007f]/.test(homePath) || paths.has(homePath)) continue;
+    ids.add(id);
+    paths.add(homePath);
+    homes.push({ key: `home:${id}`, id, label: label.trim(), homePath, isMain: true,
+      available: true, cards: null, projects: [], requests: [], projectGit: new Map(),
+      projectGitStarted: -Infinity, ready: null, checks: null, generated: "", last: 0 });
+  }
+  return homes;
+}
+
 function mateHomeKey(id) {
   return `mate:${id}`;
 }
 
-// Main-home cards keep their bare task id as their key so persisted folds and element ids stay
-// unchanged; secondmate cards prefix their home key so duplicate task ids across homes never collide.
-function homeKeyed(mate, id) {
-  return mate ? `${mate.key}:${id}` : id;
+// Legacy primary cards keep their bare IDs so saved folds and element IDs survive an upgrade.
+function homeKeyed(owner, id) {
+  return owner ? `${owner.key}:${id}` : id;
 }
 
 // A task's id where it is shown outside its tagged card.
 function taskLabel(c) {
-  return c.mate ? `${c.mate.label} · ${c.id}` : c.id;
+  const owner = c.mate ?? c.primary;
+  return owner ? `${owner.label} · ${c.id}` : c.id;
 }
 
 // Parses registered secondmate entries from the main home's data/secondmates.md, in the two route
@@ -722,12 +748,13 @@ function dependencyGraph(cards) {
   for (const c of cards ?? []) {
     if (!c?.id) continue;
     const waitingIds = [...new Set((c.waitingIds ?? []).filter((id) => id && id !== c.id))];
-    byId.set(c.id, Object.assign(c, { waitingIds }));
+    byId.set(c.key ?? c.id, Object.assign(c, { key: c.key ?? c.id, waitingIds }));
   }
   for (const c of [...byId.values()]) {
     for (const u of c.waitingIds) {
       if (!byId.has(u)) {
-        byId.set(u, { id: u, title: u, project: "", waitingIds: [], missing: true });
+        const id = c.primary ? u.slice(c.primary.key.length + 1) : u;
+        byId.set(u, { id, key: u, title: id, primary: c.primary, project: "", waitingIds: [], missing: true });
       }
     }
   }
@@ -736,7 +763,7 @@ function dependencyGraph(cards) {
   for (const c of byId.values()) {
     for (const u of c.waitingIds) {
       const list = blockingMap.get(u);
-      if (list && !list.includes(c.id)) list.push(c.id);
+      if (list && !list.includes(c.key)) list.push(c.key);
     }
   }
   for (const [id, c] of byId) {
@@ -838,11 +865,11 @@ function dependencyGraph(cards) {
         for (const u of n.waitingIds ?? []) {
           const upNode = byId.get(u);
           if (n.project && upNode?.project && n.project !== upNode.project) {
-            crossProjectEdges.push({ from: u, to: n.id, fromProject: upNode.project, toProject: n.project });
+            crossProjectEdges.push({ from: u, to: n.key, fromProject: upNode.project, toProject: n.project });
           }
         }
         if ((n.waitingIds ?? []).length > 1) {
-          joinNodes.push({ id: n.id, blockers: n.waitingIds });
+          joinNodes.push({ id: n.key, blockers: n.waitingIds });
         }
       }
       return {
@@ -879,7 +906,8 @@ function dependencyGraph(cards) {
     const id = `chain-${idx + 1}`;
     const rootId = comp.roots[0] ?? comp.nodeIds[0] ?? id;
     const leafId = comp.levels.at(-1)?.ids[0] ?? comp.nodeIds.at(-1) ?? rootId;
-    const summaryLabel = rootId !== leafId ? `${rootId} → ${leafId}` : rootId;
+    const label = (key) => byId.has(key) ? taskLabel(byId.get(key)) : key;
+    const summaryLabel = rootId !== leafId ? `${label(rootId)} → ${label(leafId)}` : label(rootId);
     const enriched = { id, summaryLabel, ...comp };
     for (const m of comp.nodeIds) componentById.set(m, enriched);
     return enriched;
@@ -978,7 +1006,7 @@ function chainSpineLayout(comp, nodesMap) {
   }
   const steps = (comp?.levels ?? []).map((lg) => ({
     level: lg.level,
-    nodes: [...lg.nodes].sort((a, b) => Number(spineSet.has(b.id)) - Number(spineSet.has(a.id))),
+    nodes: [...lg.nodes].sort((a, b) => Number(spineSet.has(b.key)) - Number(spineSet.has(a.key))),
   }));
   return {
     spine: spineIds.map((id) => nodesMap.get(id)).filter(Boolean),
@@ -1056,7 +1084,7 @@ function placeChainLane(comp, nodesMap) {
     pos.set(id, { r, c });
   };
   const { spine, steps } = chainSpineLayout(comp, nodesMap);
-  const spineIds = spine.map((n) => n.id);
+  const spineIds = spine.map((n) => n.key);
   for (const id of spineIds) put(id, 0);
   const rest = ids
     .filter((id) => !pos.has(id))
@@ -1268,7 +1296,7 @@ function searchText(c) {
   return [c.id, c.title, c.detail, c.sourceDetail, ...decision, ...open].filter(Boolean).join("\n").toLowerCase();
 }
 
-function cardsFrom(snapshot, mate = null) {
+function cardsFrom(snapshot, mate = null, primary = null) {
   const tasks = new Map((snapshot.tasks ?? []).map((t) => [t.id, t]));
   const records = (snapshot.backlog?.records ?? []).filter((r) => r.structured);
   const pairs = records.map((r) => ({ record: r, task: tasks.get(r.id) }));
@@ -1299,9 +1327,10 @@ function cardsFrom(snapshot, mate = null) {
     const id = record?.id ?? task.id;
     return {
     id,
-    key: homeKeyed(mate, id),
+    key: homeKeyed(mate ?? primary, id),
     // The registered secondmate the card comes from; null for the main home.
     mate,
+    primary,
     decision,
     openDecisions,
     inFlight: record?.state === "in_flight",
@@ -1322,7 +1351,8 @@ function cardsFrom(snapshot, mate = null) {
     title: record?.title ?? task.id,
     // Unfinished work this item waits on, by title; empty when it can start.
     waitingOn: (record?.unresolved_blocker_ids ?? []).map((id) => titles.get(id) ?? id),
-    waitingIds: record?.unresolved_blocker_ids ?? [],
+    waitingIds: (record?.unresolved_blocker_ids ?? []).filter((blocker) => blocker && blocker !== id)
+      .map((blocker) => homeKeyed(primary ? mate ?? primary : null, blocker)),
     // Backlog priority 0 (highest) to 4; null when the item has none.
     priority: /^[0-4]$/.test(String(record?.priority ?? "")) ? Number(record.priority) : null,
     project: projectOf(task?.project, record?.repo),
@@ -1370,6 +1400,8 @@ export default class FmBoard extends View {
     // The Board's own place on the keyboard's path, so Escape reaches it after a chain is picked.
     this.keys = cx.focus_handle();
     const ui = props()?.ui ?? {};
+    this.primaries = configuredPrimaries(props()?.homes);
+    this.commandHome = this.addHome = this.primaries.length === 1 ? this.primaries[0] : null;
     this.cards = null; this.graph = null; this.graphCards = undefined; this.chainLayouts = new Map();
     // Registered secondmates by id, each with its home record and Kanban cards.
     /** @type {Map<string, { home: any, cards: any[] }>} */
@@ -1476,9 +1508,10 @@ export default class FmBoard extends View {
     this.query = (ui.search ?? "").trim(); this.matchAt = 0;
     this.search.on("submit", (_e, cx) => this.findNext(cx));
     this.viewer = new FolderViewer(); this.viewProject = null;
-    if (checking() || !home()) return;
+    if (checking() || (!this.primaries.length && !home())) return;
     // props.ui.view (testing): open the viewer on that project's local copy.
-    if (ui.view) this.openView(ui.view, { path: `${home()}/projects/${ui.view}`, title: `${ui.view} · local copy` }, cx);
+    const previewOwner = this.primaries[0];
+    if (ui.view) this.openView(ui.view, this.viewSources(ui.view, previewOwner)[0], cx, previewOwner);
     // props.ui.focus and props.ui.point (previews): Focus on that card, or that card pointed to.
     if (typeof ui.focus === "string") { this.focusMode = true; this.focusId = ui.focus; }
     if (typeof ui.point === "string") this.pointedId = ui.point;
@@ -1487,15 +1520,37 @@ export default class FmBoard extends View {
     if (ui.pick) this.usePath(ui.pick, cx);
     this.listenCommands(cx);
     this.refresh(cx);
-    if (props()?.snapshot_file) return;
-    cx.timer.every(REFRESH_FALLBACK_MS, (cx) => this.refresh(cx));
+    if (!this.primaries.length && props()?.snapshot_file) return;
+    this.watchedFolders = new Set();
+    cx.timer.every(REFRESH_FALLBACK_MS, (cx) => {
+      this.refresh(cx);
+      if (this.primaries.length) this.watchHomeFolders(cx);
+    });
     cx.timer.every(10000, (cx) => this.viewer.refresh(cx));
     cx.timer.every(TAIL_REFRESH_MS, (cx) => this.readTails(cx));
     cx.timer.every(BACKGROUND_REFRESH_MS, (cx) => this.readBackground(cx));
-    for (const dir of ["state", "data"]) {
-      cx.spawn(async (cx) => {
-        for (;;) { await watchFolder(`${home()}/${dir}`); this.refresh(cx); }
-      });
+    this.watchHomeFolders(cx);
+  }
+
+  watchHomeFolders(cx) {
+    const homes = this.primaries.length ? this.primaries : [null];
+    for (const primary of homes) {
+      const root = primary?.homePath ?? home();
+      for (const dir of ["state", "data"]) {
+        const path = `${root}/${dir}`;
+        if (this.watchedFolders.has(path)) continue;
+        this.watchedFolders.add(path);
+        cx.spawn(async (cx) => {
+          // The periodic refresh covers folders that cannot currently be watched.
+          try {
+            for (;;) {
+              await watchFolder(path);
+              if (primary) this.refreshWatchedHome(cx, primary);
+              else this.refresh(cx);
+            }
+          } catch { this.watchedFolders.delete(path); }
+        });
+      }
     }
   }
 
@@ -1530,15 +1585,17 @@ export default class FmBoard extends View {
     try { localStorage.setItem(KANBAN_PROJECT_TAB_KEY, this.kanbanProjectTab ?? ""); } catch {}
   }
 
-  // The main home first, then every registered secondmate in registry order.
+  // Primary homes in layout order, then their registered secondmates in registry order.
   homes() {
     const main = { key: MAIN_HOME_KEY, label: MAIN_HOME_LABEL, homePath: home(), isMain: true, available: true };
-    return [main, ...[...this.mates.values()].map((m) => m.home)];
+    const primaries = this.primaries.length ? this.primaries : [main];
+    return [...primaries, ...primaries.flatMap((p) => [...(p.mates ?? this.mates).values()].map((m) => m.home))];
   }
 
-  // Every card Kanban draws. Other views read this.cards, the main home's own.
+  // Every card Kanban draws. Other views read this.cards from the primary homes.
   kanbanCards() {
-    return [...(this.cards ?? []), ...[...this.mates.values()].flatMap((m) => m.cards)];
+    const states = this.primaries.length ? this.primaries : [this];
+    return [...(this.cards ?? []), ...states.flatMap((state) => [...(state.mates?.values() ?? [])].flatMap((m) => m.cards))];
   }
 
   selectedHomeRecord() {
@@ -1553,8 +1610,8 @@ export default class FmBoard extends View {
   }
 
   isKanbanHomeVisible(c) {
-    if (!this.kanbanHomeFilter) return true;
-    return (c.mate?.key ?? MAIN_HOME_KEY) === this.kanbanHomeFilter;
+    if (!this.kanbanHomeFilter || (this.focusMode && c.primary && !c.mate)) return true;
+    return (c.mate?.key ?? c.primary?.key ?? MAIN_HOME_KEY) === this.kanbanHomeFilter;
   }
 
   /** @param {string | null} name @param {import("gpui-kit").Context} cx */
@@ -1680,7 +1737,8 @@ export default class FmBoard extends View {
 
   // Every project name the Board shows, from the registry and the cards.
   projectNames() {
-    return [...this.projects.map((p) => p.name), ...(this.cards ?? []).map((c) => c.project).filter(Boolean)];
+    const states = this.primaries.length ? this.primaries : [this];
+    return [...states.flatMap((state) => state.projects.map((p) => p.name)), ...(this.cards ?? []).map((c) => c.project).filter(Boolean)];
   }
 
   // Gives new names a saved color and, when live lists the projects of a good read, frees the colors
@@ -1713,15 +1771,15 @@ export default class FmBoard extends View {
     cx.notify();
   }
 
-  colorPicker(name, t) {
+  colorPicker(name, t, key) {
     const current = this.colorOf(name, t);
     const swatch = (id, color, label, onPick) => div().id(id).flex_none().w(18).h(18).rounded(9).bg(color)
       .border(2).border_color(color === current && (label !== "Auto" || !this.colorChoice[name]) ? t.foreground : t.surface)
       .cursor_pointer().hover((s) => s.opacity(0.75)).tooltip(label).on_click((_e, cx) => onPick(cx));
     return h_flex().gap(4).items_center().flex_wrap()
       .child(div().flex_none().text_size(this.fs(11)).text_color(t.dim).child("Color"))
-      .children(PROJECT_COLORS.map((c) => swatch(`color-${name}-${c}`, c, c, (cx) => this.pickColor(name, c, cx))))
-      .child(div().id(`color-${name}-auto`).flex_none().px(6).py(1).rounded(9).border(1)
+      .children(PROJECT_COLORS.map((c) => swatch(`color-${key}-${c}`, c, c, (cx) => this.pickColor(name, c, cx))))
+      .child(div().id(`color-${key}-auto`).flex_none().px(6).py(1).rounded(9).border(1)
         .border_color(this.colorChoice[name] ? t.border : t.foreground).text_size(this.fs(11)).text_color(t.muted)
         .cursor_pointer().hover((s) => s.opacity(0.75)).child("Auto")
         .on_click((_e, cx) => this.pickColor(name, null, cx)));
@@ -1763,71 +1821,116 @@ export default class FmBoard extends View {
   }
 
   // Goes through env so a test home never reaches the real inbox.
-  fm(script, args, opts) {
-    const root = home();
-    return exec("/usr/bin/env", [`FM_HOME=${root}`, `${root}/bin/${script}`, ...args], { cwd: root, ...opts });
+  fm(script, args, opts, root = home()) {
+    const overrides = this.primaries.length ? HOME_PATH_OVERRIDES : [];
+    return exec("/usr/bin/env", [...overrides, `FM_HOME=${root}`, `${root}/bin/${script}`, ...args], { cwd: root, ...opts });
   }
 
-  refresh(cx, { force = false } = {}) {
-    if (this.loading || (!force && Date.now() - this.last < MIN_GAP_MS)) return;
-    this.loading = true;
+  refresh(cx, { force = false, primary } = {}) {
+    const homes = primary !== undefined ? [primary] : this.primaries.length ? this.primaries : [null];
+    for (const target of homes) this.refreshHome(cx, target, force);
+  }
+
+  refreshWatchedHome(cx, primary) {
+    if (primary.loading || primary.watchRefresh) return;
+    const delay = MIN_GAP_MS - (Date.now() - primary.last);
+    if (delay <= 0) { this.refreshHome(cx, primary, false); return; }
+    primary.watchRefresh = cx.timer.after(delay, (cx) => {
+      primary.watchRefresh = null;
+      this.refreshHome(cx, primary, true);
+    });
+  }
+
+  refreshHome(cx, primary, force) {
+    const state = primary ?? this;
+    const root = primary?.homePath ?? home();
+    if (state.loading || (!force && Date.now() - state.last < MIN_GAP_MS)) return;
+    state.loading = true;
+    if (primary) {
+      state.snapshotLoaded = false;
+      state.watchRefresh?.cancel?.();
+      state.watchRefresh = null;
+    }
     /** @type {{ timer: import("gpui-kit").Task | null }} */
     const run = { timer: null };
-    this.activeRefresh = run;
-    const isCurrent = () => this.activeRefresh === run;
+    state.activeRefresh = run;
+    const isCurrent = () => state.activeRefresh === run;
     // Overall deadline so a hung promise (e.g. a child holding stdout open) cannot wedge loading.
     run.timer = cx.timer.after(REFRESH_TIMEOUT_MS, (cx) => {
       if (!isCurrent()) return;
-      this.activeRefresh = null;
-      this.loading = false;
-      this.last = Date.now();
-      this.error = "refresh timed out";
+      state.activeRefresh = null;
+      state.loading = false;
+      state.last = Date.now();
+      state.error = "refresh timed out";
+      if (primary && !state.snapshotLoaded) this.markSnapshotUnavailable(primary, state.error);
       cx.notify();
     });
     cx.notify();
     cx.spawn(async (cx) => {
-      const checksRead = this.loadChecks().then((info) => {
+      const checksRead = this.loadChecks(root).then((info) => {
         if (!isCurrent()) return;
-        this.checks = info?.checks ?? [];
-        this.lastCheckSweep = info?.lastSweep ?? null;
-        this.checksFailed = !info;
+        state.checks = info?.checks ?? [];
+        state.lastCheckSweep = info?.lastSweep ?? null;
+        state.checksFailed = !info;
         cx.notify();
       });
+      const watchersRead = primary ? this.loadWatchers(root).then((watchers) => {
+        if (!isCurrent()) return;
+        state.watchers = watchers;
+        cx.notify();
+      }) : null;
       try {
-        const snapshot = await this.loadSnapshot();
+        const snapshot = await this.loadSnapshot(primary);
         if (!isCurrent()) return;
         if (snapshot.schema !== "fm-fleet-snapshot.v1") throw new Error(`unknown schema ${snapshot.schema}`);
-        await this.readCoreStatus(snapshot);
+        if (primary && snapshot.backlog?.present === false) throw new Error("Backlog file is missing");
+        if (primary) await this.readHomeTag(cx, snapshot, primary, root);
+        await this.readCoreStatus(snapshot, null, primary);
         if (!isCurrent()) return;
-        this.cards = cardsFrom(snapshot);
-        this.refreshMates(cx);
-        this.generated = snapshot.generated ?? "";
-        const projects = parseRegistry(await readTextFile(`${home()}/data/projects.md`));
-        if (!isCurrent()) return;
-        this.projects = projects;
-        // An empty registry is more likely a bad read than every project removed, so it frees nothing.
-        if (this.projects.length) {
-          this.refreshProjectGit(cx, snapshot.roots?.projects);
-          this.updateColors([], new Set(this.projectNames()));
+        state.cards = cardsFrom(snapshot, null, primary);
+        if (primary) {
+          state.snapshotLoaded = true;
+          state.available = true;
+          state.unavailableReason = null;
+          this.cards = this.primaries.flatMap((h) => h.cards ?? []);
+          cx.notify();
         }
-        const inbox = await this.loadInbox(isCurrent);
+        this.refreshMates(cx, primary);
+        state.generated = snapshot.generated ?? "";
+        const projects = parseRegistry(await readTextFile(`${root}/data/projects.md`));
         if (!isCurrent()) return;
-        if (inbox.requests !== undefined) this.requests = inbox.requests;
-        this.ready = inbox.ready;
-        this.beat = inbox.beat;
-        this.watchers = inbox.watchers;
-        this.error = null;
+        state.projects = projects;
+        // An empty registry is more likely a bad read than every project removed, so it frees nothing.
+        if (state.projects.length) {
+          this.refreshProjectGit(cx, snapshot.roots?.projects, primary);
+          if (!primary || this.primaries.every((h) => h.projects.length)) this.updateColors([], new Set(this.projectNames()));
+        }
+        const inbox = await this.loadInbox(isCurrent, root, !primary);
+        if (!isCurrent()) return;
+        if (inbox.requests !== undefined) state.requests = inbox.requests;
+        state.ready = inbox.ready;
+        state.beat = inbox.beat;
+        if (!primary) state.watchers = inbox.watchers;
+        state.error = null;
       } catch (e) {
         if (!isCurrent()) return;
-        this.error = String(e?.message ?? e); // keep the last good board on screen
+        state.error = String(e?.message ?? e);
+        if (primary && !state.snapshotLoaded) this.markSnapshotUnavailable(primary, state.error);
       }
-      await checksRead;
+      await Promise.all([checksRead, watchersRead]);
       if (!isCurrent()) return;
       run.timer?.cancel?.();
-      this.activeRefresh = null;
-      this.loading = false; this.last = Date.now();
+      state.activeRefresh = null;
+      state.loading = false; state.last = Date.now();
       cx.notify();
     });
+  }
+
+  markSnapshotUnavailable(primary, reason) {
+    primary.available = false;
+    primary.unavailableReason = reason;
+    primary.cards = null;
+    this.cards = this.primaries.flatMap((h) => h.cards ?? []);
   }
 
   // exec settles only once the program's output closes, so a timeout on the program alone can hang.
@@ -1842,78 +1945,102 @@ export default class FmBoard extends View {
   // Reads every registered secondmate on its own deadline, apart from the main home's refresh, so a
   // slow or failed home holds back neither the Board nor another secondmate. A home keeps its last
   // cards until its new read ends, and a registry that could not be read changes nothing.
-  refreshMates(cx) {
-    if (this.matesLoading) return;
-    this.matesLoading = true;
+  refreshMates(cx, primary = null) {
+    const state = primary ?? this;
+    const root = primary?.homePath ?? home();
+    if (state.matesLoading) return;
+    state.matesLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const text = await this.withDeadline(cx, this.readSecondmates(), FM_EXEC_TIMEOUT_MS, "read timed out");
-        const entries = parseSecondmates(text, home());
-        this.mates = new Map(entries.map((entry) => {
-          const last = this.mates.get(entry.id);
+        const text = await this.withDeadline(cx, this.readSecondmates(root), FM_EXEC_TIMEOUT_MS, "read timed out");
+        const entries = parseSecondmates(text, root);
+        if (primary) for (const entry of entries) {
+          entry.key = `mate:${primary.id}:${entry.id}`;
+          if (this.primaries.some((h) => h.homePath === entry.homePath)) {
+            entry.registryError = "Already configured as a primary home";
+          }
+        }
+        state.mates = new Map(entries.map((entry) => {
+          const last = state.mates?.get(entry.id);
           return [entry.id, last?.home.homePath === entry.homePath ? last : { home: { ...entry, available: true }, cards: [] }];
         }));
-        this.secondmatesRegistryError = null;
+        state.secondmatesRegistryError = null;
         if (!this.selectedHomeRecord()) this.kanbanHomeFilter = null;
         cx.notify();
         await Promise.all(entries.map(async (entry) => {
           let mate;
           try {
-            mate = await this.withDeadline(cx, this.readMate(entry), REFRESH_TIMEOUT_MS, "Reading the home timed out");
+            mate = await this.withDeadline(cx, this.readMate(entry, cx, primary), REFRESH_TIMEOUT_MS, "Reading the home timed out");
           } catch (e) {
             mate = { home: { ...entry, available: false, unavailableReason: String(e?.message ?? e) }, cards: [] };
           }
-          this.mates.set(entry.id, mate);
+          state.mates.set(entry.id, mate);
           cx.notify();
         }));
       } catch (e) {
-        this.secondmatesRegistryError = `Could not read data/secondmates.md: ${String(e?.message ?? e)}`;
+        state.secondmatesRegistryError = `Could not read data/secondmates.md: ${String(e?.message ?? e)}`;
       }
-      this.matesLoading = false;
+      state.matesLoading = false;
       cx.notify();
     });
   }
 
   // The main home's secondmate registry; a home that never registered one has no such file.
-  async readSecondmates() {
+  async readSecondmates(root) {
     let text = null, reason = "no text";
-    try { text = await readTextFile(`${home()}/data/secondmates.md`); }
+    try { text = await readTextFile(`${root}/data/secondmates.md`); }
     catch (e) { reason = String(e?.message ?? e); }
     if (typeof text === "string") return text;
-    const r = await exec("sh", ["-c", REGISTRY_EXISTS_SCRIPT, "registry-exists", `${home()}/data`], { timeout: PROCESS_LIST_TIMEOUT_MS });
+    const r = await exec("sh", ["-c", REGISTRY_EXISTS_SCRIPT, "registry-exists", `${root}/data`], { timeout: PROCESS_LIST_TIMEOUT_MS });
     if (r.code === 1) return "";
     throw new Error(reason);
   }
 
-  async readMate(entry) {
+  async readMate(entry, cx, primary) {
     if (entry.registryError) throw new Error(entry.registryError);
     if (entry.remote) throw new Error(entry.host ? `Remote home on ${entry.host} is not read locally` : "Remote home is not read locally");
-    const root = home();
-    const r = await exec("sh", ["-c", HOME_SNAPSHOT_SCRIPT, "home-snapshot", entry.homePath, root], { cwd: root, timeout: FM_EXEC_TIMEOUT_MS });
+    const root = primary?.homePath ?? home();
+    const args = ["-c", HOME_SNAPSHOT_SCRIPT, "home-snapshot", entry.homePath, root];
+    const opts = { cwd: root, timeout: FM_EXEC_TIMEOUT_MS };
+    const r = primary ? await exec("/usr/bin/env", [...HOME_PATH_OVERRIDES, "sh", ...args], opts) : await exec("sh", args, opts);
     if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || `Could not read home snapshot (exit ${r.code})`);
     const snapshot = JSON.parse(r.stdout);
     if (snapshot?.schema !== "fm-fleet-snapshot.v1") throw new Error(`Unsupported snapshot schema: ${snapshot?.schema ?? "missing"}`);
     if (snapshot.backlog?.present === false) throw new Error(`Backlog file not found: ${entry.homePath}/data/backlog.md`);
-    await this.readCoreStatus(snapshot, entry);
-    return { home: { ...entry, available: true }, cards: cardsFrom(snapshot, entry) };
+    if (primary) await this.readHomeTag(cx, snapshot, entry, root);
+    await this.readCoreStatus(snapshot, entry, primary);
+    return { home: { ...entry, available: true }, cards: cardsFrom(snapshot, entry, primary) };
   }
 
-  refreshProjectGit(cx, projectRoot) {
-    if (this.projectGitLoading || Date.now() - this.projectGitStarted < PROJECT_GIT_REFRESH_MS) return;
-    this.projectGitLoading = true;
-    this.projectGitStarted = Date.now();
-    const names = this.projects.map((project) => project.name);
+  refreshProjectGit(cx, projectRoot, primary) {
+    const state = primary ?? this;
+    if (state.projectGitLoading || Date.now() - state.projectGitStarted < PROJECT_GIT_REFRESH_MS) return;
+    state.projectGitLoading = true;
+    state.projectGitStarted = Date.now();
+    const names = state.projects.map((project) => project.name);
     // Keep network work outside the 15-second Board refresh deadline.
     cx.spawn(async (cx) => {
       const boundedExec = (command, args, options) =>
         this.withDeadline(cx, exec(command, args, options), options.timeout + EXEC_GRACE_MS, "Git check timed out");
-      try { this.projectGit = await readProjectGit(boundedExec, readTextFile, home(), names, projectRoot); }
-      catch { this.projectGit = new Map(); }
-      finally { this.projectGitLoading = false; cx.notify(); }
+      try { state.projectGit = await readProjectGit(boundedExec, readTextFile, primary?.homePath ?? home(), names, projectRoot); }
+      catch { state.projectGit = new Map(); }
+      finally { state.projectGitLoading = false; cx.notify(); }
     });
   }
 
-  async readCoreStatus(snapshot, mate = null) {
+  async readHomeTag(cx, snapshot, owner, installation) {
+    if (owner.workerTag || !snapshot.tasks?.some((task) => task.backend === "hc")) return;
+    // Use the same canonical path and hash as the backend that labeled these terminals.
+    try {
+      const r = await this.withDeadline(cx, exec("bash", ["-c",
+        'FM_HOME=$1 FM_ROOT=$1; . "$2/bin/fm-backend-hometag-lib.sh" && fm_backend_hometag',
+        "board-home-tag", owner.homePath, installation], { timeout: CORE_STATUS_TIMEOUT_MS }),
+      CORE_STATUS_TIMEOUT_MS + EXEC_GRACE_MS, "Home tag read timed out");
+      if (r.code === 0) owner.workerTag = r.stdout.trim();
+    } catch {}
+  }
+
+  async readCoreStatus(snapshot, mate = null, primary = null) {
     await Promise.all((snapshot.tasks ?? []).map(async (task) => {
       if (task.backend !== "hc" || task.current_state?.state !== "unknown") return;
       const address = hcAddress(task);
@@ -1921,22 +2048,22 @@ export default class FmBoard extends View {
       const r = await exec("hc", ["get", address, "--json"], { timeout: CORE_STATUS_TIMEOUT_MS }).catch(() => null);
       if (r?.code !== 0) return;
       const terminal = JSON.parse(r.stdout);
-      if (this.isWorkerTerminal(terminal.labels, task.id, mate)) task.core_status = terminal.status?.state;
+      if (this.isWorkerTerminal(terminal.labels, task.id, mate, primary)) task.core_status = terminal.status?.state;
     }));
   }
 
-  async loadSnapshot() {
-    const file = props()?.snapshot_file;
+  async loadSnapshot(primary) {
+    const file = !primary && props()?.snapshot_file;
     if (file) return JSON.parse(await readTextFile(file));
-    const r = await this.fm("fm-fleet-snapshot.sh", ["--json"], { timeout: FM_EXEC_TIMEOUT_MS });
+    const r = await this.fm("fm-fleet-snapshot.sh", ["--json"], { timeout: FM_EXEC_TIMEOUT_MS }, primary?.homePath);
     if (r.code !== 0) throw new Error(r.stderr.trim() || `snapshot exited ${r.code}`);
     return JSON.parse(r.stdout);
   }
 
-  async loadInbox(isCurrent) {
-    const receipts = await this.fm("fm-inbox.sh", ["receipts", "--all-pending"], { timeout: FM_EXEC_TIMEOUT_MS });
+  async loadInbox(isCurrent, root, includeWatchers) {
+    const receipts = await this.fm("fm-inbox.sh", ["receipts", "--all-pending"], { timeout: FM_EXEC_TIMEOUT_MS }, root);
     if (!isCurrent()) return null;
-    const ready = await this.fm("fm-inbox.sh", ["ready"], { timeout: FM_EXEC_TIMEOUT_MS });
+    const ready = await this.fm("fm-inbox.sh", ["ready"], { timeout: FM_EXEC_TIMEOUT_MS }, root);
     if (!isCurrent()) return null;
     let requests;
     if (receipts.code === 0) {
@@ -1946,15 +2073,15 @@ export default class FmBoard extends View {
     const readyData = ready.code === 0 ? JSON.parse(ready.stdout) : null;
     const isReady = readyData ? readyData.can_receive : null;
     const beat = readyData ? readyData.wake_consumer?.beacon_age_seconds ?? null : null;
-    const watchers = await this.loadWatchers();
+    const watchers = includeWatchers ? await this.loadWatchers(root) : null;
     return { requests, ready: isReady, beat, watchers };
   }
 
   // Registered checks from state/*.check.sh filenames and the home-wide sweep mtime from state/.last-check,
   // or null when they could not be read.
-  async loadChecks() {
+  async loadChecks(root) {
     try {
-      const r = await exec("sh", ["-c", CHECKS_SCRIPT, "checks", `${home()}/state`], { timeout: PROCESS_LIST_TIMEOUT_MS });
+      const r = await exec("sh", ["-c", CHECKS_SCRIPT, "checks", `${root}/state`], { timeout: PROCESS_LIST_TIMEOUT_MS });
       if (r?.code !== 0) return null;
       const fields = (r.stdout ?? "").split("\0");
       const names = [];
@@ -1978,16 +2105,16 @@ export default class FmBoard extends View {
   // Firstmate's supervision processes, read from the home's own runtime records:
   // the supervision host and its arm (state/.supervision-host) and the watcher
   // holding state/.watch.lock. ps confirms each pid is alive and how long it has run.
-  async loadWatchers() {
+  async loadWatchers(root) {
     const roles = [];
     try {
-      for (const line of (await readTextFile(`${home()}/state/.supervision-host`)).split("\n")) {
+      for (const line of (await readTextFile(`${root}/state/.supervision-host`)).split("\n")) {
         const [role, pid] = line.split("\t");
         if ((role === "host" || role === "arm") && /^\d+$/.test(pid ?? "")) roles.push({ role: role === "host" ? "Host" : "Arm", pid });
       }
     } catch {}
     try {
-      const pid = (await readTextFile(`${home()}/state/.watch.lock/pid`)).trim();
+      const pid = (await readTextFile(`${root}/state/.watch.lock/pid`)).trim();
       if (/^\d+$/.test(pid)) roles.push({ role: "Watcher", pid });
     } catch {}
     if (!roles.length) return [];
@@ -2016,17 +2143,27 @@ export default class FmBoard extends View {
     return hit;
   }
 
-  send(text, cx, after, sent = "Request sent") {
+  send(text, cx, after, sent = "Request sent", primary = null) {
+    if (this.primaries.length && !primary) {
+      this.notice = "Choose a Firstmate home"; cx.notify(); return;
+    }
+    let requestId = `board-${Date.now()}`;
+    if (primary) {
+      primary.requestSequence = (primary.requestSequence ?? 0) + 1;
+      requestId += `-${primary.requestSequence}`;
+    }
     cx.spawn(async (cx) => {
       try {
-        const r = await this.fm("fm-inbox.sh", ["note", "--json", "--request-id", `board-${Date.now()}`, "--", text]);
+        const r = await this.fm("fm-inbox.sh", ["note", "--json", "--request-id", requestId, "--", text],
+          undefined, primary?.homePath);
         // 3 means saved but not announced: the request exists and firstmate sees it at its next drain.
         if (r.code === 0 || r.code === 3) { this.notice = sent; after?.(); }
         else this.notice = `Request failed: ${(r.stderr ?? "").trim() || r.code}`;
       } catch (e) {
         this.notice = `Request failed: ${String(e?.message ?? e)}`;
       }
-      this.last = 0; this.refresh(cx);
+      if (primary) this.refresh(cx, { primary, force: true });
+      else { this.last = 0; this.refresh(cx); }
       cx.notify();
     });
   }
@@ -2056,20 +2193,24 @@ export default class FmBoard extends View {
   }
 
   submitAdd(cx) {
+    const primary = this.addHome, mode = this.mode;
     const source = this.source.value().trim(), name = this.name.value().trim();
     const local = this.picked && source === (this.picked.remote || this.picked.folder);
     if (!source || (!local && /\s/.test(source))) { this.notice = "Check the repository URL"; cx.notify(); return; }
     if (/[\r\n]/.test(name)) { this.notice = "Check the name"; cx.notify(); return; }
     const from = local ? ` local_folder="${this.picked.folder}"` : "";
-    this.send(`[Board request] Add project: source="${source}"${from} name=${name || "(from URL)"} posture=${this.mode}`, cx, () => {
+    this.send(`[Board request] Add project: source="${source}"${from} name=${name || "(from URL)"} posture=${mode}`, cx, () => {
+      if (primary && (this.addHome !== primary || this.mode !== mode || this.source.value().trim() !== source
+        || this.name.value().trim() !== name)) return;
       this.adding = false; this.picked = null; this.source.set_value(""); this.name.set_value("");
-    });
+    }, "Request sent", primary);
   }
 
-  submitRemove(name, cx) {
+  submitRemove(name, cx, primary) {
+    const key = homeKeyed(primary, name);
     this.send(`[Board request] Remove project from firstmate: name=${name}. Remove only the registry entry and local clone, leave the remote untouched. Stop and report if the preflight finds work or unlanded changes.`, cx, () => {
-      this.confirm = null;
-    });
+      if (this.confirm === key) this.confirm = null;
+    }, "Request sent", primary);
   }
 
   button(id, label, t, onClick, strong) {
@@ -2085,6 +2226,8 @@ export default class FmBoard extends View {
 
   addForm(t) {
     return v_flex().gap(6).p(8).rounded(6).bg(t.background)
+      .when(this.primaries.length > 0, (el) => el.child(this.targetHomeControl("add", this.addHome, t,
+        (primary) => { this.addHome = primary; })))
       .child(h_flex().gap(4).items_center()
         .child(div().flex_1().min_w(0).child(this.field(this.source, t)))
         .child(this.button("add-pick", "Choose folder", t, (cx) => this.pick(cx))))
@@ -2093,65 +2236,67 @@ export default class FmBoard extends View {
         this.picked.remote ? `${this.picked.folder} · clones from remote`
           : `${this.picked.folder} · no remote, clones from this folder`)))
       .child(h_flex().gap(4).flex_wrap().children(MODES.map((m) =>
-        div().id(`mode-${m.id}`).px(6).py(2).rounded(5).cursor_pointer().text_size(this.fs(11))
-          .bg(this.mode === m.id ? t.selected : t.raised)
-          .text_color(this.mode === m.id ? t.foreground : t.muted)
-          .on_click((_e, cx) => { this.mode = m.id; cx.notify(); }).child(m.label))))
+        this.formChoice(`mode-${m.id}`, this.mode === m.id, m.label, t, () => { this.mode = m.id; }))))
       .child(h_flex().gap(4)
         .child(this.button("add-send", "Request add", t, (cx) => this.submitAdd(cx), true))
         .child(this.button("add-cancel", "Cancel", t, (cx) => { this.adding = false; cx.notify(); })));
   }
 
-  projectRow(p, t) {
-    const open = this.open.has(p.name);
-    const mine = (this.cards ?? []).filter((c) => c.project === p.name);
+  projectRow(p, t, primary) {
+    const key = homeKeyed(primary, p.name);
+    const state = primary ?? this;
+    const open = this.open.has(key);
+    const mine = (state.cards ?? []).filter((c) => c.project === p.name);
     const counts = COLUMNS.filter((c) => c.id !== "done")
       .map((c) => [c.title, mine.filter((m) => m.column === c.id).length])
       .filter(([, n]) => n > 0).map(([title, n]) => `${title} ${n}`).join(" · ");
-    const git = this.projectGit.get(p.name);
-    const compact = (this.size?.width ?? Infinity) < this.fs(git ? PROJECT_ROW_INLINE_PX + 96 : PROJECT_ROW_INLINE_PX);
+    const git = state.projectGit.get(p.name);
+    const compact = (this.size?.width ?? Infinity) < this.fs(PROJECT_ROW_INLINE_PX + (git ? 96 : 0) + (primary ? 136 : 0));
     const name = div().min_w(0).text_size(this.fs(12)).text_color(t.foreground).child(p.name);
-    const mode = this.projectModeTag(p, t, compact);
+    const mode = this.projectModeTag(p, t, compact, key);
+    const addHomeBadge = (el) => el.child(this.homeBadge({ primary }, t, `project:${key}`));
     const taskCounts = div().flex_shrink(1).min_w(0).truncate().text_size(this.fs(11)).text_color(t.dim)
       .child(counts || "No tasks");
     const title = h_flex().gap(6).items_center()
       .child(div().text_size(this.fs(10)).text_color(t.dim).child(open ? "▾" : "▸"))
-      .child(this.projectBadge(p.name, t, `ptag-${p.name}`));
+      .child(this.projectBadge(p.name, t, `ptag-${key}`));
     if (compact) title.child(name.flex_1());
     else title.child(h_flex().flex_1().min_w(96).overflow_hidden().gap(6).items_center()
       .child(name.flex_shrink(1).truncate())
+      .when(Boolean(primary), addHomeBadge)
       .child(mode)
-      .when(p.yolo, (el) => el.child(this.projectAutoMergeTag(p, t))))
-      .when(Boolean(git), (el) => el.child(this.projectGitCounts(p.name, git, t)))
+      .when(p.yolo, (el) => el.child(this.projectAutoMergeTag(p, t, key))))
+      .when(Boolean(git), (el) => el.child(this.projectGitCounts(key, git, t)))
       .child(taskCounts);
-    title.child(this.viewButton(p.name, t)).child(this.terminalButton(p.name, t));
+    title.child(this.viewButton(p.name, t, primary)).child(this.terminalButton(p.name, t, primary));
 
     // The second line gives the mode and Git counts room to wrap on smaller panels.
     const summary = compact ? v_flex().gap(2).child(title)
       .child(h_flex().pl(this.fs(38) + 18).gap(6).items_center().flex_wrap()
+        .when(Boolean(primary), addHomeBadge)
         .child(mode)
-        .when(p.yolo, (el) => el.child(this.projectAutoMergeTag(p, t)))
-        .when(Boolean(git), (el) => el.child(this.projectGitCounts(p.name, git, t)))
+        .when(p.yolo, (el) => el.child(this.projectAutoMergeTag(p, t, key)))
+        .when(Boolean(git), (el) => el.child(this.projectGitCounts(key, git, t)))
         .child(taskCounts.flex_1())) : title;
     const row = v_flex().gap(4)
-      .child(summary.id(`project-${p.name}`).cursor_pointer().hover((s) => s.opacity(0.75))
-        .on_click((_e, cx) => { if (!this.open.delete(p.name)) this.open.add(p.name); cx.notify(); }));
+      .child(summary.id(`project-${key}`).cursor_pointer().hover((s) => s.opacity(0.75))
+        .on_click((_e, cx) => { if (!this.open.delete(key)) this.open.add(key); cx.notify(); }));
     if (!open) return row;
     row.child(div().text_size(this.fs(11)).text_color(t.muted).child(p.desc))
       .child(div().text_size(this.fs(11)).text_color(t.dim)
         .child(`${modeLabel(p.mode)} · Auto-merge ${p.yolo ? "on" : "off"}`))
-      .child(this.colorPicker(p.name, t));
-    if (this.confirm === p.name) {
+      .child(this.colorPicker(p.name, t, key));
+    if (this.confirm === key) {
       return row.child(div().text_size(this.fs(11)).text_color(t.foreground)
           .child("Removes the registry entry and local clone. The remote repository stays."))
         .child(h_flex().gap(4)
-          .child(this.button(`rm-yes-${p.name}`, "Request removal", t, (cx) => this.submitRemove(p.name, cx), true))
-          .child(this.button(`rm-no-${p.name}`, "Cancel", t, (cx) => { this.confirm = null; cx.notify(); })));
+          .child(this.button(`rm-yes-${key}`, "Request removal", t, (cx) => this.submitRemove(p.name, cx, primary), true))
+          .child(this.button(`rm-no-${key}`, "Cancel", t, (cx) => { this.confirm = null; cx.notify(); })));
     }
     return row.child(h_flex().gap(4).flex_wrap()
-      .child(this.showOnBoardButton(p.name, t))
-      .child(this.button(`dir-${p.name}`, "Open folder", t, () => { exec("open", [`${home()}/projects/${p.name}`]); }))
-      .child(this.button(`rm-${p.name}`, "Remove from firstmate", t, (cx) => { this.confirm = p.name; cx.notify(); })));
+      .child(this.showOnBoardButton(p.name, t, primary))
+      .child(this.button(`dir-${key}`, "Open folder", t, () => { exec("open", [this.projectFolder(p.name, primary)]); }))
+      .child(this.button(`rm-${key}`, "Remove from firstmate", t, (cx) => { this.confirm = key; cx.notify(); })));
   }
 
   projectGitCounts(name, git, t) {
@@ -2172,35 +2317,39 @@ export default class FmBoard extends View {
   }
 
   // The filled delivery-mode chip and outlined Auto-merge tag have distinct treatments.
-  projectModeTag(p, t, compact) {
-    return div().id(`project-mode-${p.name}`).min_w(0).px(5).rounded(3)
+  projectModeTag(p, t, compact, key) {
+    return div().id(`project-mode-${key}`).min_w(0).px(5).rounded(3)
       .when(compact, (el) => el.max_w("100%").flex_none())
       .when(!compact, (el) => el.flex_shrink(1).truncate())
       .bg(t.raised).text_size(this.fs(10)).text_color(t.muted).child(modeLabel(p.mode));
   }
 
-  projectAutoMergeTag(p, t) {
-    return div().id(`project-automerge-${p.name}`).flex_none().px(5).rounded(3)
+  projectAutoMergeTag(p, t, key) {
+    return div().id(`project-automerge-${key}`).flex_none().px(5).rounded(3)
       .border_1().border_color(t.border).text_size(this.fs(10)).text_color(t.muted).child("Auto-merge");
   }
 
   // In Kanban the project's tab is the board filter, so this selects and remembers that tab;
   // Chains keeps its own project filter.
   /** @param {string} name @param {Record<string, `#${string}`>} t */
-  showOnBoardButton(name, t) {
+  showOnBoardButton(name, t, primary) {
+    const key = homeKeyed(primary, name);
     if (this.viewMode === "kanban") {
-      const shown = this.kanbanProjectTab === projectOf(name);
-      return this.button(`view-${name}`, shown ? "Show all" : "Show on board", t,
-        (cx) => this.selectKanbanProjectTab(shown ? null : name, cx));
+      const shown = this.kanbanProjectTab === projectOf(name) && (!primary || this.kanbanHomeFilter === primary.key);
+      return this.button(`view-${key}`, shown ? "Show all" : "Show on board", t, (cx) => {
+        if (primary) this.selectKanbanHomeFilter(shown ? null : primary.key, cx);
+        this.selectKanbanProjectTab(shown ? null : name, cx);
+      });
     }
-    return this.button(`view-${name}`, this.filter === name ? "Show all" : "Show on board", t, (cx) => {
+    return this.button(`view-${key}`, this.filter === name ? "Show all" : "Show on board", t, (cx) => {
       this.filter = this.filter === name ? null : name; cx.notify();
     });
   }
 
-  requestRow(n, t) {
+  requestRow(n, t, primary, index) {
     const body = n.body.replace(/^\[Board (?:요청|request)\]\s*/, "").split(/ source=| local_folder=| name=|\. /).slice(0, 2).join(" ");
     return h_flex().gap(6).child(div().flex_1().min_w(0).text_size(this.fs(11)).text_color(t.muted).truncate().child(body))
+      .when(Boolean(primary), (el) => el.child(this.homeBadge({ primary }, t, `request:${primary.key}:${index}`)))
       .child(div().flex_none().text_size(this.fs(11)).text_color(t.dim).child("Pending"));
   }
 
@@ -2227,19 +2376,19 @@ export default class FmBoard extends View {
     const list = v_flex().id("project-list").gap(8).max_h(260).min_h(0).flex_shrink(1).overflow_y_scroll();
     list.child(h_flex().justify_end().child(this.button("add-open", "+ Add", t, (cx) => { this.adding = !this.adding; cx.notify(); })));
     if (this.adding) list.child(this.addForm(t));
-    list.children(this.projects.map((p) => this.projectRow(p, t)));
-    if (this.requests.length) list.child(v_flex().gap(4).pt(6).border_t(1).border_color(t.border)
-      .children(this.requests.map((n) => this.requestRow(n, t))));
+    const primaries = this.primaries.length ? this.primaries : [null];
+    list.children(primaries.flatMap((primary) => (primary ?? this).projects.map((p) => this.projectRow(p, t, primary))));
+    const requests = primaries.flatMap((primary) => (primary ?? this).requests.map((n, index) => this.requestRow(n, t, primary, index)));
+    if (requests.length) list.child(v_flex().gap(4).pt(6).border_t(1).border_color(t.border).children(requests));
     return list;
   }
 
-  // Resolve the session for both submitted requests and editable card drafts.
-  // When its terminal cannot be proven, a submitted request becomes a Board request for the next drain.
-  async firstmateTerminal() {
+  // Resolve the session for the target home from its live lock holder PID.
+  async firstmateTerminal(homePath = home()) {
     try {
-      if (!home()) return null;
+      if (!homePath) return null;
       // Inspect on every send: a stale PID can be reused by an unrelated process.
-      const ready = await this.fm("fm-inbox.sh", ["ready"]);
+      const ready = await this.fm("fm-inbox.sh", ["ready"], undefined, homePath);
       if (ready.code !== 0) return null;
       const { lock } = JSON.parse(ready.stdout);
       if (lock?.state !== "held" || lock.live_harness !== true) return null;
@@ -2248,15 +2397,22 @@ export default class FmBoard extends View {
       const r = await exec("hc", ["ls", "--json"]);
       if (r.code !== 0) return null;
       const live = [];
+      const directMatches = [];
+      const addresses = new Set();
       for (const { address, state } of JSON.parse(r.stdout).terminals ?? []) {
-        if (state !== "live") continue;
+        if (state !== "live" || typeof address !== "string" || !address || address.startsWith("-") || addresses.has(address)) continue;
+        addresses.add(address);
         const detail = await exec("hc", ["get", address, "--json"]);
         if (detail.code !== 0) continue;
         const terminal = JSON.parse(detail.stdout);
         if (terminal.state !== "live") continue;
-        if (terminal.foreground?.pid === holder) return address;
+        if (terminal.foreground?.pid === holder) {
+          if (!this.primaries.length) return address;
+          directMatches.push(address);
+        }
         live.push({ address, pid: terminal.pid });
       }
+      if (directMatches.length) return directMatches.length === 1 ? directMatches[0] : null;
       // Other primaries may put a wrapper in the foreground. Prove ancestry
       // only when no foreground PID matched; launch cwd and agent names can drift.
       const seen = new Set();
@@ -2266,20 +2422,29 @@ export default class FmBoard extends View {
         const parent = await exec("ps", ["-o", "ppid=", "-p", String(pid)]);
         if (parent.code !== 0 || !/^\d+$/.test(parent.stdout.trim())) return null;
         pid = Number(parent.stdout.trim());
-        const terminal = live.find((x) => x.pid === pid);
-        if (terminal) return terminal.address;
+        const matches = live.filter((x) => x.pid === pid);
+        if (matches.length) return matches.length === 1 || !this.primaries.length ? matches[0].address : null;
       }
     } catch {}
     return null;
   }
 
   // One line only: a newline would submit the message early.
-  typeToFirstmate(text, fallback, done, cx, after, insertOnly = false) {
+  typeToFirstmate(text, fallback, done, cx, after, insertOnly = false, primary = null) {
+    if (this.primaries.length && !primary) {
+      this.notice = "Choose a Firstmate home"; cx.notify(); return;
+    }
     const line = insertOnly ? text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim() + " "
       : text.replace(/\s*\n\s*/g, " ").trim();
     cx.spawn(async (cx) => {
       let terminal = null;
-      try { terminal = await this.firstmateTerminal(); } catch {}
+      try {
+        const lookup = this.firstmateTerminal(primary?.homePath);
+        terminal = primary ? await this.withDeadline(cx, lookup, FM_EXEC_TIMEOUT_MS, "Firstmate terminal lookup timed out") : await lookup;
+      } catch {}
+      if (!terminal && primary) {
+        this.notice = `Could not find the Firstmate terminal for ${primary.label}`; cx.notify(); return;
+      }
       if (!terminal && insertOnly) { this.notice = "Could not find the firstmate terminal"; cx.notify(); return; }
       if (!terminal) {
         this.send(fallback, cx, after);
@@ -2367,18 +2532,18 @@ export default class FmBoard extends View {
   }
 
   /** @param {string} text @param {import("gpui-kit").Context} cx */
-  insertCardText(text, cx) {
-    this.typeToFirstmate(text, "", "Text is in the firstmate input, waiting for Enter", cx, undefined, true);
+  insertCardText(text, cx, primary) {
+    this.typeToFirstmate(text, "", "Text is in the firstmate input, waiting for Enter", cx, undefined, true, primary);
   }
 
   /** @param {string} key @param {string[]} ids @param {string} title @param {Record<string, `#${string}`>} t */
-  askButton(key, ids, title, t) {
+  askButton(key, ids, title, t, primary) {
     return div().id(`ask-card-${key}`).flex_none().p(3).rounded(5).cursor_pointer()
       .hover((s) => s.bg(t.hover)).tooltip("Ask firstmate about this task")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        this.askCard(ids, title, cx);
+        this.askCard(ids, title, cx, primary);
       })
       .child(div().w(this.fs(14)).h(this.fs(14)).rounded(this.fs(7)).border(1).border_color(t.muted)
         .flex().items_center().justify_center().text_size(this.fs(11)).text_color(t.muted).child("?"));
@@ -2386,8 +2551,8 @@ export default class FmBoard extends View {
 
   // Puts the task ids and title into the firstmate input, for the Ask icon and the `?` key.
   /** @param {string[]} ids @param {string} title @param {import("gpui-kit").Context} cx */
-  askCard(ids, title, cx) {
-    this.insertCardText(`\`[Board card] ${ids.join(", ")}: ${title.replace(/`/g, "'")}\``, cx);
+  askCard(ids, title, cx, primary) {
+    this.insertCardText(`\`[Board card] ${ids.join(", ")}: ${title.replace(/`/g, "'")}\``, cx, primary);
   }
 
   // A small icon-only card control in the Ask icon's style; the label is its tooltip and what a
@@ -2404,21 +2569,37 @@ export default class FmBoard extends View {
     return this.iconButton(`open-${c.key}`, "mods/workspace-chrome/terminal.svg", "Open worker", t, (cx) => this.openWorker(c, cx));
   }
 
-  typeCommand(command, cx) {
-    this.typeToFirstmate(command, `[Board request] Run ${command}`, `Typed ${command} into firstmate`, cx);
+  typeCommand(command, cx, primary) {
+    this.typeToFirstmate(command, `[Board request] Run ${command}`, `Typed ${command} into firstmate`, cx, undefined, false, primary);
+  }
+
+  formChoice(id, selected, label, t, choose) {
+    return div().id(id).px(6).py(2).rounded(5).cursor_pointer().text_size(this.fs(11))
+      .bg(selected ? t.selected : t.raised).text_color(selected ? t.foreground : t.muted)
+      .on_click((_e, cx) => { choose(); cx.notify(); }).child(label);
+  }
+
+  targetHomeControl(scope, selected, t, choose) {
+    return h_flex().id(`${scope}-homes`).gap(4).items_center().flex_wrap()
+      .child(div().flex_none().text_size(this.fs(11)).text_color(t.dim).child("Send to home"))
+      .children(this.primaries.map((primary) =>
+        this.formChoice(`${scope}-home-${primary.key}`, selected === primary, primary.label, t, () => choose(primary))
+          .role("button").accessibility_label(`${primary.label}${primary === selected ? ", selected" : ""}`)));
   }
 
   // The Commands tab: slash-command buttons, the Scout/Task/Memo field, and its project chips.
   commandsBody(t) {
     const el = v_flex().id("commands-body").gap(8);
-    const run = (command) => (cx) => this.typeCommand(command, cx);
+    const primary = this.commandHome;
+    const clearAsk = () => { this.ask.set_value(""); this.askProject = null; };
+    const run = (command) => (cx) => this.typeCommand(command, cx, primary);
     const request = (kind) => (cx) => {
       const text = this.ask.value().trim();
       if (!text) { this.notice = "Type what to investigate or do"; cx.notify(); return; }
       const project = this.askProject ?? "(firstmate picks)";
       this.typeToFirstmate(`[Board ${kind}] project=${project}: ${text}`,
         `[Board request] New ${kind}: project=${project} - ${text}`, `${kind === "scout" ? "Scout" : "Task"} request typed into firstmate`,
-        cx, () => { this.ask.set_value(""); this.askProject = null; });
+        cx, () => { if (this.commandHome === primary && this.ask.value().trim() === text) clearAsk(); }, false, primary);
     };
     // A memo never types into the terminal: it is saved as an inbox note at once, so it survives
     // a firstmate that is stopped on a limit or closed.
@@ -2427,7 +2608,7 @@ export default class FmBoard extends View {
       if (!text) { this.notice = "Type the note to save"; cx.notify(); return; }
       const project = this.askProject ?? "(firstmate picks)";
       this.send(`[Board memo] project=${project}: ${text} - file this in the backlog only; do not start work`,
-        cx, () => { this.ask.set_value(""); this.askProject = null; }, "Memo saved");
+        cx, () => { if (this.commandHome === primary && this.ask.value().trim() === text) clearAsk(); }, "Memo saved", primary);
     };
     const chip = (name) => {
       const on = this.askProject === name;
@@ -2437,6 +2618,10 @@ export default class FmBoard extends View {
         .child(this.projectBadge(name, t, `ask-tag-${name}`));
     };
     return el
+      .when(this.primaries.length > 0, (el) => el.child(this.targetHomeControl("command", primary, t, (next) => {
+        if (this.commandHome !== next) this.askProject = null;
+        this.commandHome = next;
+      })))
       .child(h_flex().gap(4).flex_wrap()
         .child(this.button("cmd-bearings", "Bearings", t, run("/bearings"))
           .tooltip("Status report: decisions waiting, finished, in progress, and next up"))
@@ -2462,13 +2647,14 @@ export default class FmBoard extends View {
           .tooltip("Save a note for firstmate to file in the backlog later, without starting work. Works even when firstmate is stopped")))
       .child(h_flex().gap(4).items_center().flex_wrap()
         .child(div().flex_none().text_size(this.fs(11)).text_color(t.dim).child(this.askProject ? "Project" : "Project (optional)"))
-        .children(this.projects.map((p) => chip(p.name))));
+        .children((primary?.projects ?? this.projects).map((p) => chip(p.name))));
   }
 
-  homeBadge(c, t) {
-    const label = c.mate?.label ?? MAIN_HOME_LABEL;
-    const tip = c.mate ? `Secondmate: ${label} (${c.mate.homePath})` : "Home: Firstmate";
-    return h_flex().id(`home-tag-${c.key}`).flex_none().max_w(136).gap(4).px(5).py(1).rounded(3).items_center()
+  homeBadge(c, t, key = c.key) {
+    const owner = c.mate ?? c.primary;
+    const label = owner?.label ?? MAIN_HOME_LABEL;
+    const tip = owner ? `${c.mate ? "Secondmate" : "Home"}: ${label} (${owner.homePath})` : "Home: Firstmate";
+    return h_flex().id(`home-tag-${key}`).flex_none().max_w(136).gap(4).px(5).py(1).rounded(3).items_center()
       .border(1).border_color(c.mate ? t.muted : t.border)
       .bg(c.mate ? t.raised : t.surface)
       .font_family(DATA_FONT).text_size(this.fs(10)).tooltip(tip)
@@ -2519,14 +2705,14 @@ export default class FmBoard extends View {
       .when(!focusDim && !dimmed && waiting && !current && !role, (e) => e.opacity(0.6))
       .when(hasDeps && !c.mate, (e) => e.on_hover((hovered, cx) => this.hoverChainCard(key, hovered, cx)))
       .child(this.foldRow(foldId, t, folded, c.title, badge, c)
-        .when(folded && this.viewMode === "kanban", (e) => e.child(this.homeBadge(c, t)))
-        .when(!c.mate, (e) => e.child(this.askButton(foldId, [c.id], c.title, t))));
+        .when(folded && (this.viewMode === "kanban" || c.primary), (e) => e.child(this.homeBadge(c, t)))
+        .when(!c.mate, (e) => e.child(this.askButton(foldId, [c.id], c.title, t, c.primary))));
     if (folded) return el;
     // The project and home tags sit on the state row so the title keeps the full card width.
     // In a narrow column the deferral date or wait wraps to its own line instead of being cut off.
     el.child(h_flex().id(`state-${key}`).gap(6).items_center().min_w(0).flex_wrap()
       .child(this.projectBadge(c.project || "firstmate", t, `tag-${key}`))
-      .when(this.viewMode === "kanban", (e) => e.child(this.homeBadge(c, t)))
+      .when(this.viewMode === "kanban" || Boolean(c.primary), (e) => e.child(this.homeBadge(c, t)))
       .when(c.priority !== null && c.column !== "done", (e) => e.child(div().flex_none().px(4).rounded(3).border(1)
         .border_color(c.priority === 0 ? t.foreground : t.border).font_family(DATA_FONT).text_size(this.fs(10))
         .text_color(c.priority === 0 ? t.foreground : t.muted).tooltip("Backlog priority, 0 is highest").child(`P${c.priority}`)))
@@ -2590,7 +2776,7 @@ export default class FmBoard extends View {
       el.child(div().text_size(this.fs(11)).text_color(t.dim).child(c.detail.slice(0, 140)));
     }
     const ownDecision = c.decision && !c.decision.topic;
-    if (ownDecision) this.decisionLines(el, c.decision, t, `card:${key}`, [c.id], c.column === "held" && !c.mate);
+    if (ownDecision) this.decisionLines(el, c.decision, t, `card:${key}`, [c.id], c.column === "held" && !c.mate, "", c.primary);
     c.openDecisions.forEach((d, i) => this.openDecision(el, c, d, i, t));
     const cardPr = validPrUrl(c.pr);
     if (cardPr) {
@@ -2609,7 +2795,7 @@ export default class FmBoard extends View {
       if (c.worktree && c.project) {
         const label = taskLabel(c);
         row.child(this.button(`files-${key}`, "Files", t, (cx) =>
-          this.openView(c.project, { path: c.worktree, label, title: `${c.project} · ${label}` }, cx)));
+          this.openView(c.project, { path: c.worktree, label, title: `${c.project} · ${label}` }, cx, c.primary ? c.mate ?? c.primary : null)));
       }
       el.child(row);
     }
@@ -2651,8 +2837,8 @@ export default class FmBoard extends View {
 
   // One option's answer draft, the same from a card, a topic box, or the NEXT MOVE banner.
   /** @param {string[]} ids @param {{ label: string, text: string }} o @param {string} decisionKey */
-  answerOption(ids, o, decisionKey, cx) {
-    this.insertCardText(`${answerHead(ids, decisionKey)} ${o.label} (${o.text})`, cx);
+  answerOption(ids, o, decisionKey, cx, primary) {
+    this.insertCardText(`${answerHead(ids, decisionKey)} ${o.label} (${o.text})`, cx, primary);
   }
 
   // Holds to answer now, longest-waiting first (unstamped ones last, in backlog order).
@@ -2667,7 +2853,8 @@ export default class FmBoard extends View {
   /** @param {any} c */
   topicHolds(c) {
     const topic = c.decision?.topic;
-    return topic ? (this.cards ?? []).filter((x) => x.column === "held" && x.holdGroup === "now" && x.decision?.topic === topic) : [c];
+    return topic ? (this.cards ?? []).filter((x) => x.primary === c.primary && x.column === "held"
+      && x.holdGroup === "now" && x.decision?.topic === topic) : [c];
   }
 
   /** @param {any} c */
@@ -2732,6 +2919,7 @@ export default class FmBoard extends View {
     if (!calls.length) return null;
     const { card: c, request } = calls[0];
     const ids = [c.id], { decision, key, summary } = request;
+    const actionId = (id) => c.primary ? `${id}-${c.key}:${key}` : id;
     const options = decision?.options ?? [];
     const rec = this.recommendedOption(decision);
     const action = (id, label, tooltip, onClick, primary) => h_flex().id(id).flex_none().gap(6).items_center()
@@ -2752,8 +2940,9 @@ export default class FmBoard extends View {
         .child(h_flex().gap(8).items_center().min_w(0)
           .child(h_flex().id("next-move-card").flex_1().min_w(0).gap(8).items_center().cursor_pointer()
             .hover((s) => s.opacity(0.75)).tooltip(`Show ${c.id} on the board`)
-            .on_click((_e, cx) => this.revealCard(c.id, cx))
-            .child(this.projectBadge(c.project || "firstmate", t, `next-tag-${c.id}`))
+            .on_click((_e, cx) => this.revealCard(c.key, cx))
+            .child(this.projectBadge(c.project || "firstmate", t, `next-tag-${c.key}`))
+            .when(Boolean(c.primary), (e) => e.child(this.homeBadge(c, t, `next:${c.key}`)))
             .child(div().flex_none().font_family(DATA_FONT).text_size(this.fs(11)).text_color(t.dim).child(c.id))
             .child(div().min_w(0).truncate().text_size(this.fs(11.5)).font_semibold().text_color(t.muted).child(c.title)))
           .child(div().flex_none().text_size(this.fs(11)).text_color(t.dim).child(`Next move, 1 of ${calls.length}`)))
@@ -2762,18 +2951,18 @@ export default class FmBoard extends View {
       .child(h_flex().flex_none().gap(6).items_center().flex_wrap()
         .children(options.map((o) => {
           const primary = o === rec;
-          return action(`next-opt-${o.label}`, [letter(o, primary), o.text], "Put this answer in the firstmate input",
-            (cx) => this.answerOption(ids, o, key, cx), primary);
+          return action(actionId(`next-opt-${o.label}`), [letter(o, primary), o.text], "Put this answer in the firstmate input",
+            (cx) => this.answerOption(ids, o, key, cx, c.primary), primary);
         }))
-        .child(action("next-write", ["Write answer"], "Start an answer in the firstmate input",
-          (cx) => this.insertCardText(answerHead(ids, key), cx), false)));
+        .child(action(actionId("next-write"), ["Write answer"], "Start an answer in the firstmate input",
+          (cx) => this.insertCardText(answerHead(ids, key), cx, c.primary), false)));
   }
 
   // Brings a card on the Kanban board into view and rings it in the held color for a few seconds
   // (or until Escape), for a reference such as the NEXT MOVE card line.
   /** @param {string} id @param {import("gpui-kit").Context} cx */
   revealCard(id, cx) {
-    const card = (this.cards ?? []).find((c) => c.id === id);
+    const card = (this.cards ?? []).find((c) => c.key === id);
     if (!card) return;
     if (this.viewMode !== "kanban") this.setViewMode("kanban", cx);
     const at = Date.now();
@@ -2812,17 +3001,17 @@ export default class FmBoard extends View {
   /** @param {number} delta @param {import("gpui-kit").Context} cx */
   moveFocus(delta, cx) {
     const calls = this.captainCards();
-    const at = calls.findIndex((c) => c.id === this.focusId);
-    const start = Math.max(0, calls.findIndex((c) => c.id === this.waitingHolds()[0]?.id));
+    const at = calls.findIndex((c) => c.key === this.focusId);
+    const start = Math.max(0, calls.findIndex((c) => c.key === this.waitingHolds()[0]?.key));
     this.focusCard(calls[at < 0 ? start : Math.min(calls.length - 1, Math.max(0, at + delta))], cx);
   }
 
   /** @param {any} c @param {import("gpui-kit").Context} cx */
   focusCard(c, cx) {
-    this.focusId = c?.id ?? null;
+    this.focusId = c?.key ?? null;
     if (c) {
-      this.revealed = new Set([`card:${c.id}`, c.column]);
-      if (c.decision?.topic) this.revealed.add(`group:${c.decision.topic}`);
+      this.revealed = new Set([`card:${c.key}`, c.column]);
+      if (c.decision?.topic) this.revealed.add(`group:${homeKeyed(c.primary, c.decision.topic)}`);
       this.scrollToCard(c);
       if (this.workerLive(c)) run("terminal.peek", { terminal: c.terminal });
     }
@@ -2891,12 +3080,12 @@ export default class FmBoard extends View {
       const stacked = (this.size?.width ?? Infinity) < STACK_BELOW_PX;
       const seen = new Set();
       const out = [];
-      const cardById = new Map((this.cards ?? []).map((c) => [c.id, c]));
+      const cardById = new Map((this.cards ?? []).map((c) => [c.key, c]));
       for (const comp of this.visibleChains()) {
         if (this.chainLaneFolded(comp)) continue;
         const lane = this.chainLaneLayout(comp);
         const ids = stacked
-          ? lane.steps.flatMap((step) => step.nodes.map((n) => n.id))
+          ? lane.steps.flatMap((step) => step.nodes.map((n) => n.key))
           : lane.grid.flat().filter(Boolean);
         for (const id of ids) {
           if (seen.has(id)) continue;
@@ -2906,7 +3095,7 @@ export default class FmBoard extends View {
       }
       if (this.independentOpen || this.query) {
         for (const c of this.independentCards()) {
-          if (!seen.has(c.id)) { seen.add(c.id); out.push(c); }
+          if (!seen.has(c.key)) { seen.add(c.key); out.push(c); }
         }
       }
       return out;
@@ -2958,13 +3147,13 @@ export default class FmBoard extends View {
     const key = c.key;
     if (this.viewMode === "kanban") {
       this.revealed = new Set([c.column]);
-      if (c.decision?.topic) this.revealed.add(`group:${homeKeyed(c.mate, c.decision.topic)}`);
+      if (c.decision?.topic) this.revealed.add(`group:${homeKeyed(c.mate ?? c.primary, c.decision.topic)}`);
       this.scrollToCard(c);
       return;
     }
     const chains = this.visibleChains();
     const lead = chains.length || !this.query ? 1 : 0;
-    const laneIdx = chains.findIndex((comp) => comp.nodeIds.includes(c.id));
+    const laneIdx = chains.findIndex((comp) => comp.nodeIds.includes(c.key));
     this.chainsScroll.scroll_to_item(lead + (laneIdx >= 0 ? laneIdx : chains.length));
   }
 
@@ -3051,10 +3240,10 @@ export default class FmBoard extends View {
       if (e.key === "k" || e.key === "up") { this.moveFocus(-1, cx); return true; }
       const c = this.filteredCards().find((x) => x.key === this.focusId);
       if (!c) return false;
-      if (e.key_char === "?") { this.askCard([c.id], c.title, cx); return true; }
+      if (e.key_char === "?") { this.askCard([c.id], c.title, cx, c.primary); return true; }
       if (e.key === "enter") {
         const ids = this.answerIds(c), rec = this.recommendedOption(this.answerDecision(c));
-        if (rec) this.answerOption(ids, rec, "", cx); else this.insertCardText(answerHead(ids), cx);
+        if (rec) this.answerOption(ids, rec, "", cx, c.primary); else this.insertCardText(answerHead(ids), cx, c.primary);
         return true;
       }
       if (e.key === "o" && c.terminal) { this.openWorker(c, cx); return true; }
@@ -3076,7 +3265,7 @@ export default class FmBoard extends View {
     const c = (this.viewMode === "kanban" ? this.filteredCards() : this.cards ?? []).find((x) => x.key === this.cursorId);
     if (!c) return false;
     const key = c.key;
-    if (e.key_char === "?" && !c.mate) { this.askCard([c.id], c.title, cx); return true; }
+    if (e.key_char === "?" && !c.mate) { this.askCard([c.id], c.title, cx, c.primary); return true; }
     if (e.key === "enter") {
       if (this.viewMode === "chains") { if (this.selectedCardId !== key) this.selectChainNode(key, cx); }
       else this.toggleFold(`card:${key}`, cx);
@@ -3090,11 +3279,11 @@ export default class FmBoard extends View {
   // Elsewhere they are plain text: set-aside work in Todo waits until it is brought back.
   // An open decision's options carry its key in the draft, so firstmate can close that decision.
   /** @param {string[]} ids @param {boolean} answerable @param {string} [decisionKey] */
-  decisionLines(el, decision, t, key, ids, answerable, decisionKey = "") {
+  decisionLines(el, decision, t, key, ids, answerable, decisionKey = "", primary = null) {
     for (const o of decision.options) {
       el.child(h_flex().id(`opt-${key}-${o.label}`).gap(6).px(4).py(2).rounded(5)
         .when(answerable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Put this answer in the firstmate input")
-          .on_click((_e, cx) => { cx.stop_propagation(); this.answerOption(ids, o, decisionKey, cx); }))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.answerOption(ids, o, decisionKey, cx, primary); }))
         .child(div().flex_none().text_size(this.fs(11)).font_semibold().text_color(t.accent).child(o.label))
         .child(div().flex_1().min_w(0).text_size(this.fs(11)).text_color(t.foreground).child(o.text)));
     }
@@ -3110,18 +3299,24 @@ export default class FmBoard extends View {
     el.child(v_flex().id(id).gap(1).px(4).py(2).rounded(5)
       .when(!c.mate, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
         .tooltip("Start an answer to this decision in the firstmate input")
-        .on_click((_e, cx) => { cx.stop_propagation(); this.insertCardText(answerHead([c.id], d.key), cx); }))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.insertCardText(answerHead([c.id], d.key), cx, c.primary); }))
       .child(h_flex().gap(6).items_center().min_w(0)
         .child(div().flex_none().text_size(this.fs(10)).font_semibold().text_color(t.blocked).child(d.verb))
         .child(div().flex_1().min_w(0).truncate().text_size(this.fs(10)).text_color(t.dim).child(d.key)))
       .child(div().text_size(this.fs(11)).text_color(t.foreground).child((d.decision?.question || d.summary).slice(0, 240))));
-    if (d.decision) this.decisionLines(el, d.decision, t, id, [c.id], !c.mate, d.key);
+    if (d.decision) this.decisionLines(el, d.decision, t, id, [c.id], !c.mate, d.key, c.primary);
   }
 
-  // A project's local copy plus each live worker's isolated copy of it.
-  viewSources(project) {
-    const local = { path: `${home()}/projects/${project}`, label: "local copy", title: `${project} · local copy` };
-    const workers = (this.cards ?? []).filter((c) => c.project === project && c.worktree && c.column !== "done")
+  projectFolder(project, owner) {
+    return `${owner?.homePath ?? home()}/projects/${project}`;
+  }
+
+  // A project's local copy plus each live worker's isolated copy of it from the same home.
+  viewSources(project, owner) {
+    const label = owner ? `${owner.label} · local copy` : "local copy";
+    const local = { path: this.projectFolder(project, owner), label: "local copy", title: `${project} · ${label}` };
+    const cards = owner?.isMain === false ? this.kanbanCards().filter((c) => c.mate?.key === owner.key) : (owner ?? this).cards ?? [];
+    const workers = cards.filter((c) => c.project === project && c.worktree && c.column !== "done")
       .map((c) => ({ path: c.worktree, label: c.id, title: `${project} · ${c.id}` }));
     return [local, ...workers];
   }
@@ -3129,17 +3324,18 @@ export default class FmBoard extends View {
   // The icon at the right end of a project's title row: opens that project's Files viewer,
   // switches to it from another project, or closes it when it is already shown.
   // It stops the click so the row itself does not fold or unfold.
-  viewButton(project, t) {
-    const shown = Boolean(this.viewer.root) && this.viewProject === project;
+  viewButton(project, t, primary) {
+    const key = homeKeyed(primary, project);
+    const shown = Boolean(this.viewer.root) && this.viewProject === project && (this.viewOwner ?? null) === primary;
     const stop = (_e, cx) => cx.stop_propagation();
-    return div().id(`files-${project}`).flex_none().p(3).rounded(5).cursor_pointer()
+    return div().id(`files-${key}`).flex_none().p(3).rounded(5).cursor_pointer()
       .when(shown, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .tooltip(shown ? "Close Files" : "Files")
       .on_mouse_down("left", stop)
       .on_click((_e, cx) => {
         cx.stop_propagation();
         if (shown) this.viewer.close(cx);
-        else this.openView(project, this.viewSources(project)[0], cx);
+        else this.openView(project, this.viewSources(project, primary)[0], cx, primary);
       })
       .child(svg("mods/files/folder.svg").size(this.fs(14)).text_color(shown ? t.foreground : t.muted));
   }
@@ -3147,10 +3343,11 @@ export default class FmBoard extends View {
   // Opens a new focused terminal tab on left-click, or a placement menu on right-click
   // (Split Vertical, Split Horizontal, New Tab) for this project's local copy.
   // Stops left mouse down and click so the row itself does not fold or unfold.
-  terminalButton(project, t) {
-    const open = this.terminalMenuProject === project;
+  terminalButton(project, t, primary) {
+    const key = homeKeyed(primary, project);
+    const open = this.terminalMenuProject === key;
     const stop = (_e, cx) => cx.stop_propagation();
-    const trigger = div().id(`terminal-${project}`).flex_none().p(3).rounded(5).cursor_pointer()
+    const trigger = div().id(`terminal-${key}`).flex_none().p(3).rounded(5).cursor_pointer()
       .role("button").accessibility_label("Open terminal")
       .when(open, (e) => e.bg(t.selected))
       .hover((s) => s.bg(t.hover))
@@ -3158,35 +3355,36 @@ export default class FmBoard extends View {
       .on_mouse_down("left", stop)
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        this.openProjectTerminal(project, cx);
+        this.openProjectTerminal(project, cx, "tab", primary);
       })
       .child(svg("mods/workspace-chrome/terminal.svg").size(this.fs(14)).text_color(open ? t.foreground : t.muted));
-    return Popover.new(`terminal-menu-pop-${project}`)
+    return Popover.new(`terminal-menu-pop-${key}`)
       .mouse_button("right")
       .anchor("bottom_right")
       .open(open)
       .track_focus(this.terminalMenuFocus)
       .on_open_change((next, cx) => {
         if (next) {
-          this.terminalMenuProject = project;
+          this.terminalMenuProject = key;
           this.terminalMenuAt = 0;
-        } else if (this.terminalMenuProject === project) {
+        } else if (this.terminalMenuProject === key) {
           this.terminalMenuProject = null;
         }
         cx.notify();
       })
       .trigger(trigger)
-      .content(open ? this.terminalMenu(project, t) : div());
+      .content(open ? this.terminalMenu(project, t, primary) : div());
   }
 
   // Matches Herdr's shipped menu mod look (popover surface, 1px border, 31px items, icons, keyboard nav).
-  terminalMenu(project, t) {
+  terminalMenu(project, t, primary) {
+    const key = homeKeyed(primary, project);
     const stop = (_e, cx) => cx.stop_propagation();
     const choose = (item, cx) => {
       this.terminalMenuProject = null;
-      this.openProjectTerminal(project, cx, item.place);
+      this.openProjectTerminal(project, cx, item.place, primary);
     };
-    return v_flex().id(`terminal-menu-${project}`).track_focus(this.terminalMenuFocus)
+    return v_flex().id(`terminal-menu-${key}`).track_focus(this.terminalMenuFocus)
       .w(188).p(5).rounded(10).bg(t.popover).border(1).border_color(t.border).shadow_lg().text_size(12.8)
       .on_key_down((e, cx) => {
         if (e.key === "down") this.terminalMenuAt = (this.terminalMenuAt + 1) % TERMINAL_MENU_ITEMS.length;
@@ -3198,7 +3396,7 @@ export default class FmBoard extends View {
         cx.notify();
       })
       .children(TERMINAL_MENU_ITEMS.map((item, i) =>
-        h_flex().id(`terminal-menu-${project}-${item.id}`).h(31).px(8).gap(9).rounded(7).items_center().cursor_pointer()
+        h_flex().id(`terminal-menu-${key}-${item.id}`).h(31).px(8).gap(9).rounded(7).items_center().cursor_pointer()
           .role("menu_item").text_color(t.foreground)
           .when(i === this.terminalMenuAt, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
@@ -3208,17 +3406,18 @@ export default class FmBoard extends View {
           .child(div().flex_1().child(item.label))));
   }
 
-  openProjectTerminal(project, cx, place = "tab") {
+  openProjectTerminal(project, cx, place, primary) {
     this.terminalMenuProject = null;
-    if (!home() || !project) return;
-    const folder = `${home()}/projects/${project}`;
+    if ((!primary && !home()) || !project) return;
+    const folder = this.projectFolder(project, primary);
     if (place === "right" || place === "down") this.focusAway("terminal.open", { folder, place }, cx);
     else this.focusAway("tab.new", { folder }, cx);
   }
 
-  openView(project, source, cx) {
+  openView(project, source, cx, owner = null) {
     this.clearChainSelection(cx);
     this.viewProject = project;
+    this.viewOwner = owner;
     this.viewer.target(source.path, source.title, cx);
   }
 
@@ -3323,8 +3522,8 @@ export default class FmBoard extends View {
   /** @param {any} card @param {import("gpui-kit").Context} cx */
   showCard(card, cx) {
     if (this.query && !searchText(card).includes(this.query.toLowerCase())) this.clearSearch(cx);
-    this.revealed = new Set([`card:${card.id}`, card.column]);
-    if (card.decision?.topic) this.revealed.add(`group:${card.decision.topic}`);
+    this.revealed = new Set([`card:${card.key}`, card.column]);
+    if (card.decision?.topic) this.revealed.add(`group:${homeKeyed(card.primary, card.decision.topic)}`);
     this.scrollToCard(card);
   }
 
@@ -3371,7 +3570,7 @@ export default class FmBoard extends View {
 
   /** @param {any} node @param {any} comp @param {Record<string, `#${string}`>} t @param {boolean} [compact] */
   renderDagNode(node, comp, t, compact = false) {
-    const id = node.id;
+    const id = node.key;
     const role = this.highlight?.roles?.get(id) ?? null;
     const pinnedRole = this.pinned?.roles?.get(id) ?? null;
     const isSelected = this.selectedCardId === id;
@@ -3392,7 +3591,7 @@ export default class FmBoard extends View {
     const box = v_flex().id(`dep-node-${id}`).when(!compact, (e) => e.flex_1().min_w(160)).when(compact, (e) => e.min_w(0)).gap(3).p(compact ? 5 : 7).rounded(6)
       .bg(isSelected ? t.selected : t.background).border(isSelected || pinnedRole === "upstream" || pinnedRole === "downstream" ? 2 : 1)
       .border_color(borderCol).cursor_pointer().hover((s) => s.bg(t.hover))
-      .tooltip(`${id}: ${node.title} · Click to highlight & scroll to card`)
+      .tooltip(`${taskLabel(node)}: ${node.title} · Click to highlight & scroll to card`)
       .on_hover((hovered, cx) => this.hoverChainCard(id, hovered, cx))
       .on_click((_e, cx) => { cx.stop_propagation(); this.focusCardFromInspector(id, cx); });
     const topRow = h_flex().gap(5).items_center().min_w(0)
@@ -3400,7 +3599,7 @@ export default class FmBoard extends View {
         ? div().id(`dep-tag-${id}`).flex_none().px(4).py(1).rounded(9).border(1).border_color(t.border)
           .text_size(this.fs(10)).text_color(t.muted).tooltip("Not on the board").child("unknown")
         : this.projectBadge(node.project || "firstmate", t, `dep-tag-${id}`))
-      .child(div().flex_1().min_w(0).truncate().text_size(this.fs(10.5)).font_semibold().text_color(t.muted).child(id))
+      .child(div().flex_1().min_w(0).truncate().text_size(this.fs(10.5)).font_semibold().text_color(t.muted).child(taskLabel(node)))
       .child(div().flex_none().px(4).py(0.5).rounded(4).bg(stateColor + "22").text_size(this.fs(10)).font_semibold().text_color(stateColor).child(stateLabel));
     if (roleLabel) {
       topRow.child(div().id(`dep-role-${id}`).flex_none().px(4).py(0.5).rounded(4).bg(roleColor + "24")
@@ -3411,14 +3610,14 @@ export default class FmBoard extends View {
     if (!compact) {
       const edgePills = [];
       if ((node.waitingIds?.length ?? 0) > 0) {
-        edgePills.push(div().flex_none().text_size(this.fs(10)).text_color(t.blocked).child(`← Waits on ${node.waitingIds.join(", ")}`));
+        edgePills.push(div().flex_none().text_size(this.fs(10)).text_color(t.blocked).child(`← Waits on ${node.waitingIds.map((key) => this.graph.nodes.get(key)?.id ?? key).join(", ")}`));
       }
       if ((node.blocksCount ?? 0) > 0) {
         edgePills.push(div().flex_none().text_size(this.fs(10)).text_color(t.ansi6).child(`★ Blocks ${node.blocksCount} →`));
       }
       if ((node.crossProjectBlockers?.length ?? 0) > 0) {
         edgePills.push(div().id(`dep-xproj-${id}`).flex_none().px(4).py(0.5).rounded(4).bg(t.blocked + "20")
-          .text_size(this.fs(9.5)).font_semibold().text_color(t.blocked).child(`Cross-project ← ${node.crossProjectBlockers.join(", ")}`));
+          .text_size(this.fs(9.5)).font_semibold().text_color(t.blocked).child(`Cross-project ← ${node.crossProjectBlockers.map((key) => this.graph.nodes.get(key)?.id ?? key).join(", ")}`));
       }
       if (edgePills.length) box.child(h_flex().gap(6).items_center().flex_wrap().children(edgePills));
     }
@@ -3570,7 +3769,7 @@ export default class FmBoard extends View {
     const order = new Map(COLUMNS.map((col, i) => [col.id, i]));
     const rank = (c) => c.priority ?? Infinity;
     const list = (this.cards ?? [])
-      .filter((c) => c.column !== "done" && !this.graph?.componentById?.has(c.id)
+      .filter((c) => c.column !== "done" && !this.graph?.componentById?.has(c.key)
         && (!this.filter || c.project === this.filter))
       .sort((a, b) => (order.get(a.column) ?? 99) - (order.get(b.column) ?? 99) || rank(a) - rank(b));
     return q ? list.filter((c) => searchText(c).includes(q)) : list;
@@ -3632,7 +3831,7 @@ export default class FmBoard extends View {
 
   /** @param {any} node @param {Record<string, `#${string}`>} t @param {Map<string, string>} laneRoles @param {boolean} dimLane @param {number} [minH] */
   renderChainNode(node, t, laneRoles, dimLane, minH = 0) {
-    const id = node.id;
+    const id = node.key;
     const role = laneRoles.get(id) ?? null;
     const isSelected = this.selectedCardId === id;
     const cursorSelected = !this.focusMode && this.cursorId === id && this.keys.is_focused();
@@ -3650,7 +3849,7 @@ export default class FmBoard extends View {
       .border(1).border_color(roleBorder)
       .when(dimmed, (e) => e.opacity(0.45))
       .cursor_pointer().hover((s) => s.bg(t.hover))
-      .tooltip(`${id}: ${node.title ?? id} · Click to highlight chain & open card detail`)
+      .tooltip(`${taskLabel(node)}: ${node.title ?? node.id} · Click to highlight chain & open card detail`)
       .on_hover((hovered, cx) => this.hoverChainCard(id, hovered, cx))
       .on_click((e, cx) => { cx.stop_propagation(); this.selectChainNode(id, cx, e?.click_count ?? 1); });
 
@@ -3660,7 +3859,7 @@ export default class FmBoard extends View {
           .font_family(DATA_FONT).text_size(this.fs(9.5)).text_color(t.muted).tooltip("Not on the board").child("unknown")
         : this.chainProjectBadge(node.project || "firstmate", t, `cnode-tag-${id}`))
       .child(div().flex_1().min_w(0).font_family(DATA_FONT).text_size(this.fs(9.5)).text_color(t.dim).truncate()
-        .child(chainShortId(id)))
+        .child(chainShortId(node.id)))
       .when(!node.missing && node.priority !== null && node.priority !== undefined && node.column !== "done", (e) =>
         e.child(div().id(`cnode-prio-${id}`).flex_none().font_family(DATA_FONT).text_size(this.fs(9.5))
           .when(node.priority === 0, (p) => p.font_bold())
@@ -3680,7 +3879,8 @@ export default class FmBoard extends View {
 
     card.child(topRow)
       .child(div().min_w(0).text_size(this.fs(12)).font_semibold().text_color(t.foreground).child(strip(node.title ?? id)))
-      .child(metaRow);
+      .child(metaRow)
+      .when(Boolean(node.primary), (e) => e.child(h_flex().child(this.homeBadge(node, t, `chain:${id}`))));
 
     const nodePr = validPrUrl(node.pr);
     if (nodePr) {
@@ -3775,7 +3975,7 @@ export default class FmBoard extends View {
 
     const subrows = [];
     for (const step of layout.steps) {
-      step.nodes.forEach((n, k) => subrows.push({ n, lv: step.level, first: k === 0, spine: spineSet.has(n.id) }));
+      step.nodes.forEach((n, k) => subrows.push({ n, lv: step.level, first: k === 0, spine: spineSet.has(n.key) }));
     }
 
     const stepper = v_flex().id(`chain-stepper-${comp.id}`).gap(0);
@@ -3788,7 +3988,7 @@ export default class FmBoard extends View {
           .text_color(t.dim).child(`L${s.lv}`));
       }
       if (s.spine) {
-        const pos = layout.spineIds.indexOf(s.n.id);
+        const pos = layout.spineIds.indexOf(s.n.key);
         if (pos > 0) {
           const { c, o } = segColor(pos - 1);
           rail.child(div().absolute().left(RX).top(0).h(14).w(2).border_l(1).border_color(c).when(o < 1, (e) => e.opacity(o)));
@@ -3798,7 +3998,7 @@ export default class FmBoard extends View {
           rail.child(div().absolute().left(RX).top(22).bottom(0).w(2).border_l(1).border_color(c).when(o < 1, (e) => e.opacity(o)));
         }
         const [, statusColor] = this.nodeStatus(s.n, t, true);
-        const rc = chainRoleColor(laneRoles?.get(s.n.id) ?? null, t);
+        const rc = chainRoleColor(laneRoles?.get(s.n.key) ?? null, t);
         rail.child(div().absolute().left(RX - 4).top(14).w(9).h(9).rounded(5)
           .border(1.5).border_color(rc ?? statusColor).bg(rc ?? t.surface));
       } else {
@@ -3810,7 +4010,7 @@ export default class FmBoard extends View {
           rail.child(div().absolute().left(RX).top(0).h(18).w(2).border_l(1).border_color(railC).when(railO < 1, (e) => e.opacity(railO)));
         }
         const cross = isCross(s.n);
-        const rc = chainRoleColor(laneRoles?.get(s.n.id) ?? null, t) ?? t.dim;
+        const rc = chainRoleColor(laneRoles?.get(s.n.key) ?? null, t) ?? t.dim;
         rail.child(div().absolute().top(18).left(RX).right(0).h(2).border_t(1).border_color(rc)
           .when(cross, (e) => e.border_dashed()));
       }
@@ -3819,11 +4019,11 @@ export default class FmBoard extends View {
       if (!s.spine) {
         const j = chainJoint(18);
         const cross = isCross(s.n);
-        const rc = chainRoleColor(laneRoles?.get(s.n.id) ?? null, t) ?? t.dim;
-        content.child(div().id(`chain-stepper-conn-${s.n.id}`).relative().w(20).flex_none().when(dimLane, (e) => e.opacity(0.45))
-          .child(div().id(`chain-stepper-edge-${s.n.id}-line`).absolute().top(j.lineTop).left(0).right(j.headW).h(2)
+        const rc = chainRoleColor(laneRoles?.get(s.n.key) ?? null, t) ?? t.dim;
+        content.child(div().id(`chain-stepper-conn-${s.n.key}`).relative().w(20).flex_none().when(dimLane, (e) => e.opacity(0.45))
+          .child(div().id(`chain-stepper-edge-${s.n.key}-line`).absolute().top(j.lineTop).left(0).right(j.headW).h(2)
             .border_t(1).border_color(rc).when(cross, (e) => e.border_dashed()))
-          .child(svg("mods/fm-board/arrow-head.svg").id(`chain-stepper-edge-${s.n.id}-head`).absolute()
+          .child(svg("mods/fm-board/arrow-head.svg").id(`chain-stepper-edge-${s.n.key}-head`).absolute()
             .right(0).top(j.headTop).w(j.headW).h(j.headH).text_color(rc)));
       }
       const cd = this.renderChainNode(s.n, t, laneRoles, dimLane);
@@ -3883,10 +4083,11 @@ export default class FmBoard extends View {
     }
 
     if (this.selectedCardId && comp.nodeIds.includes(this.selectedCardId)) {
-      const selectedCard = (this.cards ?? []).find((c) => c.id === this.selectedCardId);
+      const selectedCard = (this.cards ?? []).find((c) => c.key === this.selectedCardId);
       const body = selectedCard ? this.card(selectedCard, t, false)
         : div().text_size(this.fs(11)).text_color(t.muted).child("External blocker not in the current backlog snapshot.");
-      lane.child(this.taskDetail("chain-detail", this.selectedCardId, body, t, (cx) => this.clearChainSelection(cx))
+      const label = selectedCard ? taskLabel(selectedCard) : taskLabel(this.graph.nodes.get(this.selectedCardId));
+      lane.child(this.taskDetail("chain-detail", label, body, t, (cx) => this.clearChainSelection(cx))
         .pt(10).border_t(1).border_color(t.border));
     }
     return lane;
@@ -3927,9 +4128,9 @@ export default class FmBoard extends View {
       : h_flex().id("independent-list").flex_wrap().gap(6).items_start()
           .children(cards.map((c) => div().w(260).min_w(220).child(this.card(c, t, false))));
     drawer.child(list);
-    const selected = this.selectedCardId && cards.find((c) => c.id === this.selectedCardId);
+    const selected = this.selectedCardId && cards.find((c) => c.key === this.selectedCardId);
     if (selected) {
-      drawer.child(this.taskDetail("chain-detail", selected.id, this.card(selected, t, false), t, (cx) => this.clearChainSelection(cx))
+      drawer.child(this.taskDetail("chain-detail", taskLabel(selected), this.card(selected, t, false), t, (cx) => this.clearChainSelection(cx))
         .pt(10).border_t(1).border_color(t.border));
     }
     return drawer;
@@ -3960,9 +4161,10 @@ export default class FmBoard extends View {
 
   // hc can reuse an address, so the terminal must still carry this task's label, and its home tag
   // (firstmate-<hash> or 2ndmate-<id>-<hash>) must not name another home on the Board.
-  isWorkerTerminal(labels, id, mate) {
+  isWorkerTerminal(labels, id, mate, primary) {
     if (labels?.["firstmate.task"] !== `fm-${id}`) return false;
     const tag = labels["firstmate.home"];
+    if (primary) return Boolean(tag && tag === (mate ?? primary).workerTag);
     if (!tag) return true;
     const owner = /^2ndmate-(.+)-[^-]+$/.exec(tag)?.[1];
     return mate ? owner === mate.id : !this.mates.has(owner);
@@ -3971,7 +4173,7 @@ export default class FmBoard extends View {
   openWorker(c, cx) {
     cx.spawn(async (cx) => {
       const r = await exec("hc", ["get", c.terminal, "--json"]);
-      if (r.code === 0 && this.isWorkerTerminal(JSON.parse(r.stdout).labels, c.id, c.mate)) {
+      if (r.code === 0 && this.isWorkerTerminal(JSON.parse(r.stdout).labels, c.id, c.mate, c.primary)) {
         this.notice = "";
         this.focusAway("agent.focus", { terminal: c.terminal }, cx);
       } else {
@@ -4010,7 +4212,7 @@ export default class FmBoard extends View {
   // A card's worker terminal is live and still carries this task's label (hc can reuse an address).
   workerLive(c) {
     if (!c.terminal || c.column === "done") return false;
-    return this.isWorkerTerminal(this.liveWorkers?.get(c.terminal)?.labels, c.id, c.mate);
+    return this.isWorkerTerminal(this.liveWorkers?.get(c.terminal)?.labels, c.id, c.mate, c.primary);
   }
 
   // The worker terminal's own status, which Herdr reports, as opposed to the card's task state:
@@ -4124,7 +4326,7 @@ export default class FmBoard extends View {
 
   // One box per topic: the question and its options once, then every task it decides.
   group(topic, cards, t) {
-    const { mate } = cards[0], topicKey = homeKeyed(mate, topic);
+    const { mate, primary } = cards[0], topicKey = homeKeyed(mate ?? primary, topic);
     const foldId = `group:${topicKey}`, folded = this.folded.has(foldId) && !this.query && !this.revealed.has(foldId);
     const decision = sharedDecision(cards);
     const ids = cards.map((c) => c.id), question = decision.question || topic;
@@ -4134,9 +4336,10 @@ export default class FmBoard extends View {
       .when(boxDimmed, (e) => e.opacity(FOCUS_DIM))
       .child(this.foldRow(foldId, t, folded, question,
         div().flex_none().text_size(this.fs(11)).text_color(t.dim).child(String(cards.length)))
-        .when(!mate, (e) => e.child(this.askButton(foldId, ids, question, t))));
+        .when(Boolean(primary), (e) => e.child(this.homeBadge(cards[0], t, `group:${topicKey}`)))
+        .when(!mate, (e) => e.child(this.askButton(foldId, ids, question, t, primary))));
     if (folded) return box;
-    this.decisionLines(box, decision, t, foldId, ids, !mate && cards.some((c) => c.column === "held"));
+    this.decisionLines(box, decision, t, foldId, ids, !mate && cards.some((c) => c.column === "held"), "", primary);
     return box.children(cards.map((c) => this.card(c, t, true, boxDimmed)));
   }
 
@@ -4147,7 +4350,7 @@ export default class FmBoard extends View {
     for (const c of cards) {
       const topic = c.decision?.topic;
       if (!topic) { out.push({ card: c }); continue; }
-      const topicKey = homeKeyed(c.mate, topic);
+      const topicKey = homeKeyed(c.mate ?? c.primary, topic);
       if (!groups.has(topicKey)) { groups.set(topicKey, []); out.push({ topic, cards: groups.get(topicKey) }); }
       groups.get(topicKey).push(c);
     }
@@ -4190,10 +4393,10 @@ export default class FmBoard extends View {
           ? layout.steps.flatMap((step) => step.nodes)
           : layout.grid.flat().map((id) => (id ? this.graph.nodes.get(id) : null)).filter(Boolean);
         for (const n of drawn) {
-          if (!n.missing && n.column !== "done" && searchText(n).includes(q)) ids.push(n.id);
+          if (!n.missing && n.column !== "done" && searchText(n).includes(q)) ids.push(n.key);
         }
       }
-      for (const c of this.independentCards()) ids.push(c.id);
+      for (const c of this.independentCards()) ids.push(c.key);
       return ids;
     }
     return this.filteredCards().map((c) => c.key);
@@ -4350,7 +4553,7 @@ export default class FmBoard extends View {
       ? `${selected.label} · Unavailable: ${selected.unavailableReason}`
       : selected
         ? `Showing Kanban cards from ${selected.label} · Click to switch home`
-        : "Filter Kanban cards by Firstmate or registered secondmate";
+        : this.primaries.length ? "Filter Kanban cards by home" : "Filter Kanban cards by Firstmate or registered secondmate";
     const trigger = h_flex().id("kanban-home-toggle").flex_none().max_w(180).gap(5).items_center()
       .px(7).py(2.5).mb(3).rounded(4).cursor_pointer()
       .role("button").accessibility_label("Home filter")
@@ -4435,6 +4638,9 @@ export default class FmBoard extends View {
         (cx) => this.selectKanbanHomeFilter(h.key, cx),
       ));
     }
+    const registryErrors = this.primaries.length
+      ? this.primaries.filter((h) => h.secondmatesRegistryError).map((h) => `${h.label} · ${h.secondmatesRegistryError}`)
+      : this.secondmatesRegistryError ? [this.secondmatesRegistryError] : [];
     return v_flex().id("kanban-home-menu").track_focus(this.homeMenuFocus)
       .w(284).p(8).gap(6).rounded(10).bg(t.popover).border(1).border_color(t.border).shadow_lg()
       .on_key_down((e, cx) => {
@@ -4443,9 +4649,9 @@ export default class FmBoard extends View {
       .child(div().pb(6).border_b(1).border_color(t.border)
         .text_size(this.fs(11.5)).font_semibold().text_color(t.foreground).child("Kanban homes"))
       .child(list)
-      .when(Boolean(this.secondmatesRegistryError), (el) => el.child(
+      .when(registryErrors.length > 0, (el) => el.child(
         div().id("kanban-home-registry-error").pt(5).border_t(1).border_color(t.border)
-          .text_size(this.fs(10)).text_color(t.blocked).child(this.secondmatesRegistryError),
+          .text_size(this.fs(10)).text_color(t.blocked).child(registryErrors.join("\n")),
       ))
       .child(div().pt(5).border_t(1).border_color(t.border)
         .text_size(this.fs(10)).text_color(t.dim).child("Composes with project tabs in Kanban."));
@@ -4621,7 +4827,7 @@ export default class FmBoard extends View {
       && (!q || searchText(c).includes(q)));
     // Highest priority first; equal or unset priorities keep backlog order (sort is stable).
     const rank = (c) => c.priority ?? Infinity;
-    if (id === "done" && all.some((c) => c.mate !== all[0].mate)) {
+    if (id === "done" && all.some((c) => (c.mate ?? c.primary) !== (all[0].mate ?? all[0].primary))) {
       // Oldest first. An undated card whose record is still active just finished; an undated Done
       // record is history.
       const day = (c) => c.completedOn ?? (c.recordDone ? "" : "9999");
@@ -4694,8 +4900,9 @@ export default class FmBoard extends View {
 
   // One chip per supervision process: a dot (alive or gone), the role, and how long it
   // has run; the watcher chip adds the age of its last heartbeat beacon.
-  watcherChips(t) {
-    const list = this.watchers ?? [];
+  watcherChips(t, primary) {
+    const { watchers = [], beat = null } = primary ?? this;
+    const list = watchers;
     if (!list.length) return [this.badge("No watcher", t.ansi1)];
     const short = (etime) => { // ps etime [[dd-]hh:]mm:ss -> 17m, 2h05m, 3d
       const [d, rest] = etime.includes("-") ? etime.split("-") : [null, etime];
@@ -4703,11 +4910,11 @@ export default class FmBoard extends View {
       return d ? `${d}d` : h ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`;
     };
     return list.map((w) => {
-      const stale = w.role === "Watcher" && this.beat !== null && this.beat > 120;
+      const stale = w.role === "Watcher" && beat !== null && beat > 120;
       const color = !w.up ? t.ansi1 : stale ? t.working : t.ansi2;
-      const label = !w.up ? `${w.role} down` : w.role === "Watcher" && this.beat !== null
-        ? `${w.role} ${short(w.up)} · beat ${this.beat}s` : `${w.role} ${short(w.up)}`;
-      return h_flex().id(`watch-${w.role}`).flex_none().gap(4).items_center()
+      const label = !w.up ? `${w.role} down` : w.role === "Watcher" && beat !== null
+        ? `${w.role} ${short(w.up)} · beat ${beat}s` : `${w.role} ${short(w.up)}`;
+      return h_flex().id(`watch-${homeKeyed(primary, w.role)}`).flex_none().gap(4).items_center()
         .tooltip(`${w.role} pid ${w.pid}${w.up ? `, running ${w.up}` : ", not running"}`)
         .child(div().w(6).h(6).rounded(3).bg(color))
         .child(div().text_size(this.fs(11)).text_color(w.up ? t.dim : t.ansi1).child(label));
@@ -4715,51 +4922,71 @@ export default class FmBoard extends View {
   }
 
   footer(t) {
+    if (!this.primaries.length) return this.homeFooter(t);
+    return v_flex().id("board-status").gap(4).min_w(0)
+      .children(this.primaries.map((primary) => this.homeFooter(t, primary)))
+      .when(Boolean(this.notice), (el) => el.child(div().text_size(this.fs(11)).text_color(t.dim).child(this.notice)));
+  }
+
+  homeFooter(t, primary) {
+    const state = primary ?? this;
     const text = (value) => div().min_w(0).text_size(this.fs(11)).text_color(t.dim).truncate().child(value);
     const right = h_flex().flex_none().gap(6).items_center().min_w(0);
     const refreshNow = (e) => e.cursor_pointer().hover((s) => s.opacity(0.75))
       .tooltip("Click to refresh now")
-      .on_click((_e, cx) => this.refresh(cx, { force: true }));
-    if (this.error && !this.loading) {
-      right.child(refreshNow(h_flex().id("refresh").gap(6).items_center().min_w(0)
-        .child(text(this.error)).child(this.badge("Update failed", t.ansi1))));
-    } else if (!this.cards) right.child(text("Loading"));
+      .on_click((_e, cx) => this.refresh(cx, { primary, force: true }));
+    const id = homeKeyed(primary, "refresh");
+    if (state.error && !state.loading) {
+      right.child(refreshNow(h_flex().id(id).gap(6).items_center().min_w(0)
+        .child(text(state.error)).child(this.badge("Update failed", t.ansi1))));
+    } else if (!state.cards) right.child(text("Loading"));
     else {
-      if (this.notice) right.child(text(`${this.notice} ·`));
-      const updated = div().id("refresh").min_w(0).text_size(this.fs(11)).text_color(t.dim).truncate()
-        .child(this.loading ? "Refreshing…" : `Updated ${koreaTime(this.generated)}`)
-        .when(!this.loading, refreshNow);
+      if (!primary && this.notice) right.child(text(`${this.notice} ·`));
+      const updated = div().id(id).min_w(0).text_size(this.fs(11)).text_color(t.dim).truncate()
+        .child(state.loading ? "Refreshing…" : `Updated ${koreaTime(state.generated)}`)
+        .when(!state.loading, refreshNow);
       right.child(updated);
-      if (this.ready !== null) right.child(this.ready ? this.badge("Receiving", t.ansi2) : this.badge("Not receiving", t.working));
+      if (state.ready !== null) right.child(state.ready ? this.badge("Receiving", t.ansi2) : this.badge("Not receiving", t.working));
     }
     // The whole status group sits at the strip's right end, apart from the tabs, so a red
     // "No watcher" never reads as another tab.
-    return h_flex().id("board-status").flex_none().gap(10).items_center().justify_end().min_w(0)
-      .child(h_flex().flex_shrink(1).min_w(0).gap(10).items_center().overflow_hidden().children(this.watcherChips(t)))
+    return h_flex().id(homeKeyed(primary, "board-status")).flex_none().gap(10).items_center().min_w(0)
+      .when(!primary, (el) => el.justify_end())
+      .when(Boolean(primary), (el) => el.flex_wrap().child(this.homeBadge({ primary }, t, `watchers:${primary.key}`)))
+      .child(h_flex().flex_shrink(1).min_w(0).gap(10).items_center().overflow_hidden().children(this.watcherChips(t, primary)))
       .child(right);
   }
 
   // Compact monitoring list of registered checks (state/*.check.sh) and the home-wide last sweep time.
   checksBody(t) {
-    const list = this.checks ?? [];
-    const sweep = this.checks === null ? "Loading…"
-      : this.checksFailed ? "Could not read"
-      : (localTime(this.lastCheckSweep) || "Not recorded");
-    const wrap = v_flex().id("checks-section").gap(4)
+    if (!this.primaries.length) return this.homeChecks(t);
+    return v_flex().gap(8).max_h(260).min_h(0).flex_shrink(1).overflow_y_scroll()
+      .children(this.primaries.map((primary) => this.homeChecks(t, primary)));
+  }
+
+  homeChecks(t, primary) {
+    const state = primary ?? this;
+    const list = state.checks ?? [];
+    const sweep = state.checks === null ? "Loading…"
+      : state.checksFailed ? "Could not read"
+      : (localTime(state.lastCheckSweep) || "Not recorded");
+    const wrap = v_flex().id(homeKeyed(primary, "checks-section")).gap(4)
       .child(h_flex().gap(8).items_center().justify_between()
         .child(div().flex_none().text_size(this.fs(11.5)).font_semibold().text_color(t.foreground).child("Registered checks"))
-        .child(div().id("checks-last-sweep").min_w(0).truncate().text_size(this.fs(11)).text_color(t.dim)
+        .when(Boolean(primary), (el) => el.child(this.homeBadge({ primary }, t, `checks:${primary.key}`)))
+        .child(div().id(homeKeyed(primary, "checks-last-sweep")).min_w(0).truncate().text_size(this.fs(11)).text_color(t.dim)
           .tooltip("Home-wide watcher check-sweep time from state/.last-check; Firstmate does not record per-check running state, last run, or result")
           .child(`Last sweep (all checks): ${sweep}`)));
-    const rows = v_flex().id("checks-list").gap(2).max_h(110).min_h(0).flex_shrink(1).overflow_y_scroll();
-    if (this.checks === null) {
+    const rows = v_flex().id(homeKeyed(primary, "checks-list")).gap(2)
+      .when(!primary, (el) => el.max_h(110).min_h(0).flex_shrink(1).overflow_y_scroll());
+    if (state.checks === null) {
       rows.child(div().px(6).text_size(this.fs(11)).text_color(t.dim).child("Loading registered checks…"));
-    } else if (this.checksFailed) {
+    } else if (state.checksFailed) {
       rows.child(div().px(6).text_size(this.fs(11)).text_color(t.dim).child("Could not read registered checks"));
     } else if (!list.length) {
       rows.child(div().px(6).text_size(this.fs(11)).text_color(t.dim).child("No registered checks"));
     } else {
-      rows.children(list.map((c) => h_flex().id(`check-${c.name}`).gap(6).px(6).py(1).items_center().min_w(0)
+      rows.children(list.map((c) => h_flex().id(`check-${homeKeyed(primary, c.name)}`).gap(6).px(6).py(1).items_center().min_w(0)
         .tooltip(`Registered check file: state/${c.name}.check.sh`)
         .child(div().flex_none().w(5).h(5).rounded(2.5).bg(t.muted))
         .child(div().flex_1().min_w(0).truncate().text_size(this.fs(11)).text_color(t.foreground).child(c.name))));
@@ -4784,21 +5011,25 @@ export default class FmBoard extends View {
         .child(div().text_size(this.fs(12)).font_semibold().text_color(on ? t.foreground : t.muted).child(label))
         .children(extra.filter(Boolean));
     };
-    const pending = this.requests.length;
+    const states = this.primaries.length ? this.primaries : [this];
+    const pending = states.reduce((n, state) => n + state.requests.length, 0);
+    const projectCount = states.reduce((n, state) => n + state.projects.length, 0);
+    const checks = states.filter((state) => state.checks !== null && !state.checksFailed);
     const strip = h_flex().id("bottom-tabs").gap(16).items_end().flex_wrap()
       .when(!folded, (e) => e.border_b(1).border_color(t.border))
       .child(tab("commands", "Commands"))
-      .child(tab("projects", "Projects", this.count(this.projects.length, t), pending > 0
+      .child(tab("projects", "Projects", this.count(projectCount, t), pending > 0
         ? div().id("projects-pending").flex_none().px(6).rounded(3).border(1).border_color(t.working)
           .font_family(DATA_FONT).font_weight(500).text_size(this.fs(10)).text_color(t.working)
           .tooltip("Board requests and Memos firstmate has not handled yet").child(`${pending} pending`)
         : null))
-      .child(tab("checks", "Checks", this.checks !== null && !this.checksFailed ? this.count(this.checks.length, t) : null))
-      .child(div().flex_1().min_w(0).pb(6).child(this.footer(t)));
+      .child(tab("checks", "Checks", checks.length ? this.count(checks.reduce((n, state) => n + state.checks.length, 0), t) : null))
+      .when(!this.primaries.length, (el) => el.child(div().flex_1().min_w(0).pb(6).child(this.footer(t))));
     const base = v_flex().id("bottom-group").flex_none().gap(8);
     const el = (joined
       ? base.px(8).pt(6).pb(folded ? 0 : 6).bg(t.background).border_t(1).border_color(t.border)
-      : this.frame(base, t)).child(strip);
+      : this.frame(base, t)).child(strip)
+      .when(this.primaries.length > 0, (box) => box.child(this.footer(t)));
     if (folded) return el;
     return el.child(this.bottomTab === "projects" ? this.projectsBody(t)
       : this.bottomTab === "checks" ? this.checksBody(t) : this.commandsBody(t));
@@ -4844,7 +5075,7 @@ export default class FmBoard extends View {
     const t = theme();
     const joined = joinsSheetDivider(layout(), layoutOptions());
     const panelBg = joined ? t.background : t.canvas;
-    if (!home()) return this.panelFrame(v_flex().id("home-required").size_full().bg(panelBg).p(16)
+    if (!this.primaries.length && !home()) return this.panelFrame(v_flex().id("home-required").size_full().bg(panelBg).p(16)
       .child(v_flex().gap(8).p(16).rounded(8).bg(t.surface).border(1).border_color(t.border)
         .child(div().text_size(16).font_semibold().text_color(t.foreground).child("Firstmate home required"))
         .child(div().text_size(13).text_color(t.muted).child("Set the home prop on this mod in your layout to the path of your firstmate home."))), t, joined);
@@ -4933,7 +5164,7 @@ export default class FmBoard extends View {
           .child(div().id("viewer-wrap").size_full().pl(4).pr(8)
             .when(joined, (e) => e.py(6)).when(!joined, (e) => e.pt(2.5).pb(3))
             .on_size_change((size, cx) => { this.rightSplitWidth = size.width; cx.notify(); })
-            .child(this.viewer.render(t, (px) => this.fs(px), this.viewSources(this.viewProject))))), t, joined);
+            .child(this.viewer.render(t, (px) => this.fs(px), this.viewSources(this.viewProject, this.viewOwner))))), t, joined);
     }
     if (!narrowMod && inspectorShown) {
       this.splitWasOpen = true;

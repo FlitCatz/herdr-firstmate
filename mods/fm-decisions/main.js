@@ -764,9 +764,7 @@ export default class FmDecisions extends View {
         div()
           .text_size(12.5)
           .text_color(t.muted)
-          .child(this.homes.length > 1
-            ? "Click Refresh to check for chat questions again."
-            : "Resolve the state/chat-asks.json error above and click Refresh."),
+          .child("Resolve the state/chat-asks.json error above and click Refresh."),
       );
   }
 
@@ -917,7 +915,7 @@ export default class FmDecisions extends View {
     if (this.homes.length > 1) {
       body.children(failedHomes.map((home) => this.renderErrorBanner(
         `decisions-error-${home.id}`,
-        `Could not load chat questions for ${home.label}. Click Refresh to try again.`,
+        `Could not load chat questions for ${home.label}: ${home.error}`,
         t,
       )));
     }
@@ -1389,7 +1387,7 @@ export default class FmDecisions extends View {
         el.child(this.renderErrorBanner(
           "decisions-error-banner",
           this.homes.length > 1
-            ? `Could not load chat questions for ${errorHome.label}. Click Refresh to try again.`
+            ? `Could not load chat questions for ${errorHome.label}: ${loadError}`
             : `Could not load chat questions: ${loadError}`,
           t,
         )),

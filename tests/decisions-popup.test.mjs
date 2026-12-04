@@ -1268,7 +1268,7 @@ test("FmDecisions watches each home independently and keeps healthy rows across 
   assert.ok(app.byId(mapleId));
   assert.ok(app.byId(cedarId));
   await notifyMaple("{bad json");
-  assert.match(app.byId("decisions-error-maple")?.text, /Maple/);
+  assert.match(app.byId("decisions-error-maple")?.text, /^Could not load chat questions for Maple: Invalid JSON in state\/chat-asks\.json/);
   assert.equal(app.byId(mapleId), undefined);
   assert.ok(app.byId(cedarId));
   app.press("j");
@@ -1278,13 +1278,48 @@ test("FmDecisions watches each home independently and keeps healthy rows across 
   assert.equal(app.byId("detail-title")?.text, "Healthy ask");
   app.press("backspace");
 
+  await notifyMaple(JSON.stringify({ schema: "fm-chat-asks.v0", asks: [] }));
+  assert.match(app.byId("decisions-error-maple")?.text, /^Could not load chat questions for Maple: Unknown chat-asks schema fm-chat-asks\.v0/);
+  assert.ok(app.byId(cedarId));
+
   await notifyMaple(makeChatAsksJson([makeAsk({ question: "Restored ask" })]));
   assert.match(app.byId(mapleId)?.text, /Restored ask/);
   assert.equal(app.byId("decisions-error-maple"), undefined);
-  assert.deepEqual(app.readCalls, [asksFile(maple), asksFile(cedar), asksFile(maple), asksFile(maple), asksFile(maple)]);
+  assert.deepEqual(app.readCalls, [asksFile(maple), asksFile(cedar), asksFile(maple), asksFile(maple), asksFile(maple), asksFile(maple)]);
   app.press("escape");
   assert.equal(app.watches[1].cancelled, true);
   assert.equal(app.watches.at(-1).cancelled, true);
+});
+
+test("FmDecisions names the failed home and its reason in the detail page and when every home fails", async () => {
+  const sources = new Map([
+    [asksFile(maple), makeChatAsksJson([makeAsk({ question: "Maple ask" })])],
+    [asksFile(cedar), makeChatAsksJson([makeAsk({ question: "Cedar ask" })])],
+  ]);
+  const app = await mountDecisions({
+    homes: [maple, cedar],
+    readHandler: (path) => sources.get(path),
+  });
+  app.press("2");
+  assert.equal(app.byId("detail-title")?.text, "Cedar ask");
+
+  sources.set(asksFile(cedar), "{bad json");
+  app.press("r");
+  await app.flush();
+  assert.match(app.byId("decisions-error-banner")?.text ?? "", /^Could not load chat questions for Cedar: Invalid JSON in state\/chat-asks\.json/);
+  assert.match(app.byId("decisions-load-failed")?.text ?? "", /Resolve the state\/chat-asks\.json error above and click Refresh\./);
+
+  app.press("backspace");
+  assert.equal(app.byId("decisions-error-banner"), undefined);
+  assert.match(app.byId("decisions-error-cedar")?.text ?? "", /^Could not load chat questions for Cedar: Invalid JSON/);
+  assert.match(app.byId("decision-row-maple/ask-cost-edit")?.text ?? "", /Maple ask/);
+
+  sources.set(asksFile(maple), JSON.stringify({ schema: "fm-chat-asks.v0", asks: [] }));
+  app.press("r");
+  await app.flush();
+  assert.match(app.byId("decisions-error-maple")?.text ?? "", /^Could not load chat questions for Maple: Unknown chat-asks schema fm-chat-asks\.v0/);
+  assert.match(app.byId("decisions-error-cedar")?.text ?? "", /^Could not load chat questions for Cedar: Invalid JSON/);
+  assert.match(app.byId("decisions-load-failed")?.text ?? "", /Resolve the state\/chat-asks\.json error above and click Refresh\./);
 });
 
 test("FmDecisions displays ready homes before a peer read times out and ignores its late result", async () => {
@@ -1300,7 +1335,7 @@ test("FmDecisions displays ready homes before a peer read times out and ignores 
   const timeout = app.timers.find(({ ms, cancelled }) => ms === 15000 && !cancelled);
   assert.ok(timeout, "the pending read has a deadline");
   timeout.fire();
-  assert.match(app.byId("decisions-error-maple")?.text, /Maple/);
+  assert.equal(app.byId("decisions-error-maple")?.text, "Could not load chat questions for Maple: Refresh timed out");
   finishMaple(makeChatAsksJson([makeAsk()]));
   await app.flush();
   assert.equal(app.byId("decision-row-maple/ask-cost-edit"), undefined);

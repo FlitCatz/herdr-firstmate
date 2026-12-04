@@ -4809,9 +4809,10 @@ export default class FmBoard extends View {
     return this.keys.is_focused() || this.focusedInputs.size > 0;
   }
 
-  // A 1px perimeter whose color follows focus without layout shift. Its corners are rounded 10 px
-  // inside a rounded wrapper; where the panel joins the sheet divider its left corners are square
-  // like the bare Files and Changes panels.
+  // A 1px frame whose color follows focus without layout shift. Inside a rounded wrapper it is a
+  // full perimeter rounded 10 px. Where the panel joins the sheet divider it sits flush like the bare
+  // Files and Changes panels: square left corners and only side edges, since the sheet draws the
+  // top and bottom.
   panelFrame(el, t) {
     const focused = this.panelFocused();
     const joined = joinsSheetDivider(layout(), layoutOptions());
@@ -4819,8 +4820,9 @@ export default class FmBoard extends View {
     // before focus finishes leaving, so defer one tick to redraw with the updated panelFocused().
     const deferRedraw = (_e, cx) => { cx.timer.after(0, (later) => later.notify()); };
     return v_flex().id("panel-frame").size_full().min_h(0)
-      .when(joined, (frame) => frame.rounded_r(10)).when(!joined, (frame) => frame.rounded(10)).overflow_hidden().bg(t.canvas)
-      .border(1).border_color(focused ? t.accent : t.border)
+      .when(joined, (frame) => frame.rounded_r(10).border_l(1).border_r(1))
+      .when(!joined, (frame) => frame.rounded(10).border(1))
+      .overflow_hidden().bg(t.canvas).border_color(focused ? t.accent : t.border)
       .when(focused, (frame) => frame
         .on_mouse_down_out(deferRedraw)
         .on_key_down(deferRedraw))

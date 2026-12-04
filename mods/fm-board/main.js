@@ -4787,13 +4787,13 @@ export default class FmBoard extends View {
     return this.keys.is_focused() || this.focusedInputs.size > 0;
   }
 
-  // Matches the terminal pane's 1 px rounded perimeter frame so focus changes border color without layout shift.
+  // Matches the sheet panel's square left edge and 10 px right corners so focus changes border color without layout shift.
   panelFrame(el, t) {
     const focused = this.panelFocused();
     // gpui-kit offers no blur event on a FocusHandle; mouse_down_out and panel key_down can fire
     // before focus finishes leaving, so defer one tick to redraw with the updated panelFocused().
     const deferRedraw = (_e, cx) => { cx.timer.after(0, (later) => later.notify()); };
-    return v_flex().id("panel-frame").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.canvas)
+    return v_flex().id("panel-frame").size_full().min_h(0).rounded_r(10).overflow_hidden().bg(t.canvas)
       .border(1).border_color(focused ? t.accent : t.border)
       .when(focused, (frame) => frame
         .on_mouse_down_out(deferRedraw)

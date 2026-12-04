@@ -3860,7 +3860,23 @@ test("Chains Enter on an Independent drawer card opens chain-detail and Escape c
   assert.deepEqual(JSON.parse(JSON.stringify(b.commands.filter((c) => c.name === "pane.focus"))), [{ name: "pane.focus", args: { terminal: "t3" } }]);
 });
 
-test("Board panel-frame matches the terminal pane border and switches to accent without layout shift when focused", async () => {
+function frameRadii(calls) {
+  const radii = { tl: 0, tr: 0, br: 0, bl: 0 };
+  for (const [fn, v] of calls) {
+    if (fn === "rounded") radii.tl = radii.tr = radii.br = radii.bl = v;
+    else if (fn === "rounded_l") radii.tl = radii.bl = v;
+    else if (fn === "rounded_r") radii.tr = radii.br = v;
+    else if (fn === "rounded_t") radii.tl = radii.tr = v;
+    else if (fn === "rounded_b") radii.bl = radii.br = v;
+    else if (fn === "rounded_tl") radii.tl = v;
+    else if (fn === "rounded_tr") radii.tr = v;
+    else if (fn === "rounded_br") radii.br = v;
+    else if (fn === "rounded_bl") radii.bl = v;
+  }
+  return radii;
+}
+
+test("Board panel-frame keeps left corners square, rounds right corners to 10, and switches 1px border to accent without layout shift when focused", async () => {
   const theme = { accent: "#1f62d0", border: "#dddddd", canvas: "#f7f7f7" };
   const b = await board({ theme });
   b.view.size = { width: 1280, height: 800 };
@@ -3868,29 +3884,30 @@ test("Board panel-frame matches the terminal pane border and switches to accent 
   const frameCalls = () => b.items.find((x) => x.id === "panel-frame").calls;
   const borderState = () => ({
     width: frameCalls().findLast((c) => c[0] === "border")?.[1],
-    radius: frameCalls().findLast((c) => c[0] === "rounded")?.[1],
+    radii: frameRadii(frameCalls()),
     color: frameCalls().findLast((c) => c[0] === "border_color")?.[1],
   });
 
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.border });
+  const expectedRadii = { tl: 0, tr: 10, br: 10, bl: 0 };
+  assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.border });
   b.sendCommand("focus");
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.accent });
+  assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.accent });
 
   // Focusing a Board input keeps the perimeter border lit after keys loses direct focus, until blur.
   b.focused.push({});
   b.view.search.emit("focus");
   b.redraw();
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.accent });
+  assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.accent });
   b.view.search.emit("blur");
   b.redraw();
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.border });
+  assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.border });
 
   // Open split views keep the perimeter border on the whole panel rather than only the left pane.
   b.click("dep-inspector-toggle");
   b.sendCommand("focus");
   const frame = b.items.find((x) => x.id === "panel-frame");
   assert.ok(frame.childIds.includes("root") && frame.childIds.includes("inspector-wrap"));
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.accent });
+  assert.deepEqual(borderState(), { width: 1, radii: expectedRadii, color: theme.accent });
 });
 
 test("Board panel-frame schedules a next-frame redraw on mouse_down_out while focused so clicking away clears the accent border", async () => {
@@ -4656,4 +4673,54 @@ test("right-clicking a Projects Terminal button opens a popup menu for Split Ver
     [{ name: "terminal.open", args: { folder: `${HOME}/projects/maple-workshop`, place: "down" } }],
   );
   assert.ok(!b.ids.includes("terminal-menu-maple-workshop"));
+});
+
+test("Board panel-frame squares top-left and bottom-left corners across home-required, split viewer, and Chains views", async () => {
+  const theme = { accent: "#1f62d0", border: "#dddddd", canvas: "#f7f7f7" };
+  const expectedRadii = { tl: 0, tr: 10, br: 10, bl: 0 };
+
+  // Home-required placeholder wraps in the same panel-frame geometry.
+  const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
+    .replace(/^import .*;$/gm, "").replace("export default class FmBoard", "class FmBoard");
+  const cx = {
+    notify() {}, stop_propagation() {}, spawn() {},
+    timer: { every() {}, after() {} },
+    focus_handle: () => ({ focus() {}, is_focused: () => false, release: () => true }),
+  };
+  const FmBoard = vm.runInNewContext(`${source}\nFmBoard`, {
+    View: class {}, div: element, svg: element, v_flex: element, h_flex: element, Input: { new: element },
+    h_resizable: element, resizable_panel: element, Popover: { new: (popId) => element().popover_id(popId) },
+    InputState: { new: () => ({ on() {}, value: () => "", set_value() {} }) },
+    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    FolderViewer: class { constructor() { this.root = null; } },
+    readProjectGit,
+    props: () => ({ home: "" }),
+    checking: () => true, theme: () => theme, settings: () => ({ font_size: 14 }),
+    terminals: () => [], focused: () => null, nextCommand: () => Promise.resolve(null),
+    run() {}, openOverlay: () => "o1", layout: () => null, setShared() {}, appHome: () => "/fictional/herdr-home",
+    localStorage: { getItem: () => null, setItem() {} },
+    readTextFile: async () => null, watchFolder: () => ({ cancel() {} }), exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+    pickFolder: async () => null,
+  });
+  const missingHomeView = new FmBoard();
+  missingHomeView.init(null, cx);
+  const missingHomeFrame = drawn(missingHomeView.render(cx)).find((x) => x.id === "panel-frame");
+  assert.deepEqual(frameRadii(missingHomeFrame.calls), expectedRadii);
+  assert.equal(missingHomeFrame.calls.findLast((c) => c[0] === "border")?.[1], 1);
+
+  // Split Files viewer and Chains mode keep square left corners and radius-10 right corners.
+  const b = await board({ theme });
+  b.view.size = { width: 1280, height: 800 };
+  b.click("view-mode-chains");
+  assert.deepEqual(frameRadii(b.items.find((x) => x.id === "panel-frame").calls), expectedRadii);
+
+  b.click("view-mode-kanban");
+  b.view.viewer = {
+    root: `${HOME}/projects/maple-workshop`,
+    render: () => element().id("viewer-stub"),
+  };
+  b.redraw();
+  const viewerFrame = b.items.find((x) => x.id === "panel-frame");
+  assert.ok(viewerFrame.childIds.includes("viewer-wrap"));
+  assert.deepEqual(frameRadii(viewerFrame.calls), expectedRadii);
 });

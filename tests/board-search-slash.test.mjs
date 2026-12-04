@@ -178,7 +178,7 @@ async function mountBoard({
     },
     run: (name, args) => { commands.push({ name, args }); },
     openOverlay: () => "overlay-1",
-    layout: () => null,
+    layout: () => null, layoutOptions: () => ({}),
     setShared: () => {},
     appHome: () => "/fictional/herdr-home",
     localStorage: store,

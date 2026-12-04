@@ -102,6 +102,8 @@ test("layouts/firstmate.json is a valid Herdr 0.1.20 main clone with Firstmate i
   assert.deepEqual(main.content.pane.header, { content: { mod: "sheet-pane" }, program_background: true, height: 32 });
   assert.equal(main.content.pane.focus_lone, false);
   assert.equal(main.content.pane.veil, 0.15);
+  assert.equal(main.content.pane.corners, undefined);
+  assert.equal(main.content.pane.radius, undefined);
 
   // Panel stays hidden, proportional (weight 2, min 280, no max cap), and leaves sheet corners intact.
   const panel = byId.get("panel");
@@ -109,6 +111,8 @@ test("layouts/firstmate.json is a valid Herdr 0.1.20 main clone with Firstmate i
   assert.deepEqual(panel.size, { weight: 2 });
   assert.equal(panel.min, 280);
   assert.equal(panel.max, undefined, "panel must not cap width with max: 900 so wide Board and Inspector fit");
+  assert.deepEqual(panel.padding, [1, 0]);
+  assert.equal(panel.corners, undefined);
   assert.equal(panel.radius, undefined);
   assert.equal(panel.border, undefined);
   assert.equal(panel.focus, undefined);

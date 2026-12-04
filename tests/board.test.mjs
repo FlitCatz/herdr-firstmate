@@ -94,7 +94,7 @@ function geometry(items) {
 }
 
 // The Board with the fixture loaded, as Herdr would run it with the preview props.
-async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, terminals = [], focusedTarget = null, stubInsert = true, gitMapping = null } = {}) {
+async function board({ projects, store = { getItem: () => null, setItem() {} }, registryFails = false, exec = async () => ({ code: 1, stdout: "", stderr: "" }), snapshot: customSnapshot = null, ui = {}, checkMode = false, preview = true, theme: customTheme = null, prViewer = false, rootLayout = null, layoutChoices = {}, terminals = [], focusedTarget = null, stubInsert = true, gitMapping = null } = {}) {
   // The registry the Board reads; tests change it, then reload.
   const registry = { projects: projects ?? ["maple-workshop", "orchard-atlas"], fails: registryFails };
   const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
@@ -144,7 +144,7 @@ async function board({ projects, store = { getItem: () => null, setItem() {} }, 
     },
     run: (name, args) => { commands.push({ name, args }); },
     openOverlay: (spec) => { overlays.push(spec); return `overlay-${overlays.length}`; },
-    layout: () => rootLayout, setShared: (key, value) => { sharedSet.push({ key, value }); },
+    layout: () => rootLayout, layoutOptions: () => layoutChoices, setShared: (key, value) => { sharedSet.push({ key, value }); },
     appHome: () => "/fictional/herdr-home",
     localStorage: store,
     readTextFile: async (file) => {
@@ -1770,7 +1770,7 @@ test("refresh bounds exec timeouts, clears loading after deadline, ignores stale
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     FolderViewer: class { constructor() { this.root = null; } close() { this.root = null; } },
     props: () => ({ home: HOME, collapsed: [] }), checking: () => false,
-    theme: () => theme, settings: () => ({ font_size: 14 }), terminals: () => [], focused: () => null, run() {},
+    theme: () => theme, settings: () => ({ font_size: 14 }), terminals: () => [], focused: () => null, run() {}, layout: () => null, layoutOptions: () => ({}),
     localStorage: { getItem: () => null, setItem() {} },
     readTextFile: async (file) => {
       if (file === `${HOME}/data/projects.md`) return "- maple-workshop - Fictional project.\n";
@@ -3860,37 +3860,141 @@ test("Chains Enter on an Independent drawer card opens chain-detail and Escape c
   assert.deepEqual(JSON.parse(JSON.stringify(b.commands.filter((c) => c.name === "pane.focus"))), [{ name: "pane.focus", args: { terminal: "t3" } }]);
 });
 
-test("Board panel-frame matches the terminal pane border and switches to accent without layout shift when focused", async () => {
-  const theme = { accent: "#1f62d0", border: "#dddddd", canvas: "#f7f7f7" };
-  const b = await board({ theme });
+const firstmateLayout = JSON.parse(await readFile(new URL("layouts/firstmate.json", root), "utf8"));
+const JOINED_RADII = { tl: 0, tr: 10, br: 10, bl: 0 };
+const SQUARE_RADII = { tl: 0, tr: 0, br: 0, bl: 0 };
+const CARD_RADII = { tl: 8, tr: 8, br: 8, bl: 8 };
+const ROUNDED_RADII = { tl: 10, tr: 10, br: 10, bl: 10 };
+const JOINED_BORDERS = { t: 0, r: 1, b: 0, l: 0 };
+const PERIMETER_BORDERS = { t: 1, r: 1, b: 1, l: 1 };
+
+function frameBorders(calls) {
+  const widths = { t: 0, r: 0, b: 0, l: 0 };
+  for (const [fn, v] of calls) {
+    if (fn === "border") widths.t = widths.r = widths.b = widths.l = v;
+    else if (fn === "border_t") widths.t = v;
+    else if (fn === "border_r") widths.r = v;
+    else if (fn === "border_b") widths.b = v;
+    else if (fn === "border_l") widths.l = v;
+  }
+  return widths;
+}
+
+function frameRadii(calls) {
+  const radii = { tl: 0, tr: 0, br: 0, bl: 0 };
+  for (const [fn, v] of calls) {
+    if (fn === "rounded") radii.tl = radii.tr = radii.br = radii.bl = v;
+    else if (fn === "rounded_l") radii.tl = radii.bl = v;
+    else if (fn === "rounded_r") radii.tr = radii.br = v;
+    else if (fn === "rounded_t") radii.tl = radii.tr = v;
+    else if (fn === "rounded_b") radii.bl = radii.br = v;
+    else if (fn === "rounded_tl") radii.tl = v;
+    else if (fn === "rounded_tr") radii.tr = v;
+    else if (fn === "rounded_br") radii.br = v;
+    else if (fn === "rounded_bl") radii.bl = v;
+  }
+  return radii;
+}
+
+function framePadding(calls) {
+  const pad = { t: 0, r: 0, b: 0, l: 0 };
+  for (const [fn, v] of calls) {
+    if (fn === "p") pad.t = pad.r = pad.b = pad.l = v;
+    else if (fn === "px") pad.l = pad.r = v;
+    else if (fn === "py") pad.t = pad.b = v;
+    else if (fn === "pt") pad.t = v;
+    else if (fn === "pr") pad.r = v;
+    else if (fn === "pb") pad.b = v;
+    else if (fn === "pl") pad.l = v;
+  }
+  return pad;
+}
+
+test("Board panel-frame in the Firstmate sheet with Pane gaps Off omits the second left border and outer dark inset, flattens inner section boxes, and keeps a right-edge focus cue", async () => {
+  const theme = { accent: "#1f62d0", border: "#dddddd", background: "#ffffff", canvas: "#f7f7f7" };
+  const b = await board({ theme, rootLayout: firstmateLayout, layoutChoices: { pane_gaps: "off" } });
   b.view.size = { width: 1280, height: 800 };
   b.redraw();
-  const frameCalls = () => b.items.find((x) => x.id === "panel-frame").calls;
+  const byId = (id) => b.items.find((x) => x.id === id);
+  const frameCalls = () => byId("panel-frame").calls;
   const borderState = () => ({
-    width: frameCalls().findLast((c) => c[0] === "border")?.[1],
-    radius: frameCalls().findLast((c) => c[0] === "rounded")?.[1],
+    widths: frameBorders(frameCalls()),
+    radii: frameRadii(frameCalls()),
+    bg: frameCalls().findLast((c) => c[0] === "bg")?.[1],
     color: frameCalls().findLast((c) => c[0] === "border_color")?.[1],
   });
 
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.border });
-  b.sendCommand("focus");
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.accent });
+  assert.deepEqual(borderState(), { widths: JOINED_BORDERS, radii: JOINED_RADII, bg: theme.background, color: theme.border });
+  assert.equal(byId("root").calls.findLast((c) => c[0] === "bg")?.[1], theme.background);
+  assert.deepEqual(framePadding(byId("root").calls), { t: 0, r: 0, b: 0, l: 0 });
+  assert.equal(byId("root").calls.findLast((c) => c[0] === "gap")?.[1], undefined);
 
-  // Focusing a Board input keeps the perimeter border lit after keys loses direct focus, until blur.
+  // Inner sections sit flush on the sheet background without rounded enclosing frames, while keeping interior spacing.
+  assert.deepEqual(frameRadii(byId("today").calls), SQUARE_RADII);
+  assert.deepEqual(frameBorders(byId("today").calls), { t: 0, r: 0, b: 1, l: 0 });
+  assert.deepEqual(frameRadii(byId("next-move").calls), SQUARE_RADII);
+  assert.deepEqual(frameBorders(byId("next-move").calls), { t: 0, r: 0, b: 1, l: 0 });
+  assert.deepEqual(frameRadii(byId("board-section").calls), SQUARE_RADII);
+  assert.deepEqual(frameBorders(byId("board-section").calls), { t: 0, r: 0, b: 0, l: 0 });
+  assert.deepEqual(framePadding(byId("board-section").calls), { t: 6, r: 8, b: 6, l: 8 });
+  assert.deepEqual(frameRadii(byId("bottom-group").calls), SQUARE_RADII);
+  assert.deepEqual(frameBorders(byId("bottom-group").calls), { t: 1, r: 0, b: 0, l: 0 });
+  assert.deepEqual(framePadding(byId("bottom-group").calls), { t: 6, r: 8, b: 6, l: 8 });
+
+  b.sendCommand("focus");
+  assert.deepEqual(borderState(), { widths: JOINED_BORDERS, radii: JOINED_RADII, bg: theme.background, color: theme.accent });
+
+  // Focusing a Board input keeps the right-edge focus cue lit after keys loses direct focus, until blur.
   b.focused.push({});
   b.view.search.emit("focus");
   b.redraw();
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.accent });
+  assert.deepEqual(borderState(), { widths: JOINED_BORDERS, radii: JOINED_RADII, bg: theme.background, color: theme.accent });
   b.view.search.emit("blur");
   b.redraw();
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.border });
+  assert.deepEqual(borderState(), { widths: JOINED_BORDERS, radii: JOINED_RADII, bg: theme.background, color: theme.border });
 
-  // Open split views keep the perimeter border on the whole panel rather than only the left pane.
+  // Open split views keep the joined frame and sheet background across the whole panel.
   b.click("dep-inspector-toggle");
   b.sendCommand("focus");
-  const frame = b.items.find((x) => x.id === "panel-frame");
+  const frame = byId("panel-frame");
   assert.ok(frame.childIds.includes("root") && frame.childIds.includes("inspector-wrap"));
-  assert.deepEqual(borderState(), { width: 1, radius: 10, color: theme.accent });
+  assert.deepEqual(borderState(), { widths: JOINED_BORDERS, radii: JOINED_RADII, bg: theme.background, color: theme.accent });
+});
+
+test("Board panel-frame keeps a full 1px perimeter rounded to 10, canvas inset, and rounded section frames inside each Pane gaps preset and outside the joined sheet", async () => {
+  const theme = { accent: "#1f62d0", border: "#dddddd", background: "#ffffff", canvas: "#f7f7f7" };
+  const cases = [
+    ...["4", "8", "12"].map((gaps) => ({ rootLayout: firstmateLayout, layoutChoices: { pane_gaps: gaps } })),
+    { rootLayout: null, layoutChoices: {} },
+    { rootLayout: { id: "root", type: "row", children: [{ id: "board", type: "block", content: { mod: "fm-board" } }] }, layoutChoices: {} },
+  ];
+  for (const { rootLayout, layoutChoices } of cases) {
+    const b = await board({ theme, rootLayout, layoutChoices });
+    b.view.size = { width: 1280, height: 800 };
+    b.redraw();
+    const byId = (id) => b.items.find((x) => x.id === id);
+    const frameState = () => {
+      const calls = byId("panel-frame").calls;
+      return {
+        widths: frameBorders(calls),
+        radii: frameRadii(calls),
+        bg: calls.findLast((c) => c[0] === "bg")?.[1],
+        color: calls.findLast((c) => c[0] === "border_color")?.[1],
+      };
+    };
+    const label = JSON.stringify(layoutChoices) + (rootLayout === firstmateLayout ? " firstmate" : " other layout");
+    assert.deepEqual(frameState(), { widths: PERIMETER_BORDERS, radii: ROUNDED_RADII, bg: theme.canvas, color: theme.border }, label);
+    assert.equal(byId("root").calls.findLast((c) => c[0] === "bg")?.[1], theme.canvas, label);
+    assert.deepEqual(framePadding(byId("root").calls), { t: 2.5, r: 8, b: 3, l: 8 }, label);
+    assert.deepEqual(frameRadii(byId("today").calls), CARD_RADII, label);
+    assert.deepEqual(frameBorders(byId("today").calls), PERIMETER_BORDERS, label);
+    assert.deepEqual(frameRadii(byId("board-section").calls), CARD_RADII, label);
+    assert.deepEqual(frameBorders(byId("board-section").calls), PERIMETER_BORDERS, label);
+    assert.deepEqual(frameRadii(byId("bottom-group").calls), CARD_RADII, label);
+    assert.deepEqual(frameBorders(byId("bottom-group").calls), PERIMETER_BORDERS, label);
+    b.sendCommand("focus");
+    assert.deepEqual(frameState(), { widths: PERIMETER_BORDERS, radii: ROUNDED_RADII, bg: theme.canvas, color: theme.accent }, label);
+  }
 });
 
 test("Board panel-frame schedules a next-frame redraw on mouse_down_out while focused so clicking away clears the accent border", async () => {
@@ -4656,4 +4760,68 @@ test("right-clicking a Projects Terminal button opens a popup menu for Split Ver
     [{ name: "terminal.open", args: { folder: `${HOME}/projects/maple-workshop`, place: "down" } }],
   );
   assert.ok(!b.ids.includes("terminal-menu-maple-workshop"));
+});
+
+test("Board panel-frame in the Firstmate sheet with Pane gaps Off squares top-left and bottom-left corners across home-required, split viewer, folded bottom, and Chains views", async () => {
+  const theme = { accent: "#1f62d0", border: "#dddddd", background: "#ffffff", canvas: "#f7f7f7" };
+  const expectedRadii = JOINED_RADII;
+
+  // Home-required placeholder wraps in the same panel-frame geometry.
+  const source = (await readFile(new URL("mods/fm-board/main.js", root), "utf8"))
+    .replace(/^import .*;$/gm, "").replace("export default class FmBoard", "class FmBoard");
+  const cx = {
+    notify() {}, stop_propagation() {}, spawn() {},
+    timer: { every() {}, after() {} },
+    focus_handle: () => ({ focus() {}, is_focused: () => false, release: () => true }),
+  };
+  const FmBoard = vm.runInNewContext(`${source}\nFmBoard`, {
+    View: class {}, div: element, svg: element, v_flex: element, h_flex: element, Input: { new: element },
+    h_resizable: element, resizable_panel: element, Popover: { new: (popId) => element().popover_id(popId) },
+    InputState: { new: () => ({ on() {}, value: () => "", set_value() {} }) },
+    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    FolderViewer: class { constructor() { this.root = null; } },
+    readProjectGit,
+    props: () => ({ home: "" }),
+    checking: () => true, theme: () => theme, settings: () => ({ font_size: 14 }),
+    terminals: () => [], focused: () => null, nextCommand: () => Promise.resolve(null),
+    run() {}, openOverlay: () => "o1", layout: () => firstmateLayout, layoutOptions: () => ({ pane_gaps: "off" }), setShared() {}, appHome: () => "/fictional/herdr-home",
+    localStorage: { getItem: () => null, setItem() {} },
+    readTextFile: async () => null, watchFolder: () => ({ cancel() {} }), exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+    pickFolder: async () => null,
+  });
+  const missingHomeView = new FmBoard();
+  missingHomeView.init(null, cx);
+  const missingHomeNodes = drawn(missingHomeView.render(cx));
+  const missingHomeFrame = missingHomeNodes.find((x) => x.id === "panel-frame");
+  assert.deepEqual(frameRadii(missingHomeFrame.calls), expectedRadii);
+  assert.deepEqual(frameBorders(missingHomeFrame.calls), JOINED_BORDERS);
+  assert.equal(missingHomeFrame.calls.findLast((c) => c[0] === "bg")?.[1], theme.background);
+  assert.equal(missingHomeNodes.find((x) => x.id === "home-required").calls.findLast((c) => c[0] === "bg")?.[1], theme.background);
+
+  // Split Files viewer, folded bottom strip, and Chains mode keep square left corners, zero left stroke, and sheet background.
+  const b = await board({ theme, rootLayout: firstmateLayout, layoutChoices: { pane_gaps: "off" } });
+  b.view.size = { width: 1280, height: 800 };
+  b.click("bottom-tab-commands");
+  assert.deepEqual(framePadding(b.items.find((x) => x.id === "bottom-group").calls), { t: 6, r: 8, b: 0, l: 8 });
+  b.click("bottom-tab-commands");
+  assert.deepEqual(framePadding(b.items.find((x) => x.id === "bottom-group").calls), { t: 6, r: 8, b: 6, l: 8 });
+
+  b.click("view-mode-chains");
+  assert.deepEqual(frameRadii(b.items.find((x) => x.id === "panel-frame").calls), expectedRadii);
+  assert.deepEqual(frameBorders(b.items.find((x) => x.id === "panel-frame").calls), JOINED_BORDERS);
+
+  b.click("view-mode-kanban");
+  b.view.viewer = {
+    root: `${HOME}/projects/maple-workshop`,
+    render: () => element().id("viewer-stub"),
+  };
+  b.redraw();
+  const viewerFrame = b.items.find((x) => x.id === "panel-frame");
+  assert.ok(viewerFrame.childIds.includes("viewer-wrap"));
+  assert.deepEqual(frameRadii(viewerFrame.calls), expectedRadii);
+  assert.deepEqual(frameBorders(viewerFrame.calls), JOINED_BORDERS);
+  assert.equal(viewerFrame.calls.findLast((c) => c[0] === "bg")?.[1], theme.background);
+  const viewerTree = b.view.render({ notify() {}, timer: { after() {} } });
+  const viewerSplitCalls = viewerTree.node.kids[0].node.calls;
+  assert.equal(viewerSplitCalls.findLast((c) => c[0] === "bg")?.[1], theme.background);
 });

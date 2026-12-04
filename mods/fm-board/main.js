@@ -8,7 +8,7 @@
 // installation and operational home; the other props support preview fixtures.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, h_resizable, resizable_panel, ScrollHandle, Popover } from "gpui-base";
-import { exec, pickFolder, props, readTextFile, watchFolder, theme, settings, run, focused, terminals, checking, appHome, layout, setShared, nextCommand } from "herdr";
+import { exec, pickFolder, props, readTextFile, watchFolder, theme, settings, run, focused, terminals, checking, appHome, layout, layoutOptions, setShared, nextCommand } from "herdr";
 import { FolderViewer } from "./viewer.js";
 import { readProjectGit } from "./project-git.js";
 
@@ -206,6 +206,28 @@ function findNode(node, id) {
     if (found) return found;
   }
   return null;
+}
+// The nodes from the layout root down to the first block showing this mod, or null.
+function modPath(node, mod) {
+  if (node?.content?.mod === mod) return [node];
+  for (const child of node?.children ?? []) {
+    const found = modPath(child, mod);
+    if (found) return [node, ...found];
+  }
+  return null;
+}
+// Whether the Board's panel joins the sheet at a divider, as in the Firstmate sheet with Pane gaps
+// Off. The chosen pane_gaps preset patches the layout: it drops the sheet divider and rounds the
+// panel's own corners, so the nearest ancestor with a divider or corners decides.
+function joinsSheetDivider(root, options) {
+  const gaps = root?.options?.pane_gaps;
+  const patches = gaps?.set?.[options?.pane_gaps ?? gaps?.default] ?? {};
+  for (const node of (modPath(root, "fm-board") ?? []).slice(0, -1).reverse()) {
+    const look = { ...node, ...patches[node.id] };
+    if (look.divider) return true;
+    if (look.corners) return false;
+  }
+  return false;
 }
 // The Korea-time date (YYYY-MM-DD) of a moment, the calendar the backlog's done dates use.
 /** @param {number} ms */
@@ -2668,8 +2690,8 @@ export default class FmBoard extends View {
 
   // Five counts across the top: what landed today, what waits on the captain, what runs, what is
   // ready to land, and what is blocked. Done today follows the backlog's own (Korea-time) dates.
-  /** @param {Record<string, string>} t @param {any[]} holds @param {boolean} stacked */
-  todayStrip(t, holds, stacked) {
+  /** @param {Record<string, string>} t @param {any[]} holds @param {boolean} stacked @param {boolean} [joined] */
+  todayStrip(t, holds, stacked, joined = false) {
     const cards = this.cards ?? [];
     const now = Date.now(), today = koreaDate(now);
     const of = (col) => cards.filter((c) => c.column === col);
@@ -2685,7 +2707,9 @@ export default class FmBoard extends View {
       ["blocked", "Blocked", blocked.length, failed ? `${failed} failed` : "", "ansi1"],
     ];
     const blank = String.fromCharCode(0xa0); // keeps an empty sub-line one line tall
-    return h_flex().id("today").flex_none().rounded(8).bg(t.background).border(1).border_color(t.border)
+    return h_flex().id("today").flex_none().bg(t.background)
+      .when(joined, (e) => e.border_b(1).border_color(t.border))
+      .when(!joined, (e) => e.rounded(8).border(1).border_color(t.border))
       .when(stacked, (e) => e.flex_wrap())
       .children(cells.map(([id, label, n, sub, color], i) => v_flex().id(`today-${id}`).flex_1().min_w(stacked ? 110 : 0)
         .gap(2).px(12).py(8)
@@ -2700,8 +2724,8 @@ export default class FmBoard extends View {
 
   // Surface live decision requests on current in-flight work, in Board order and then in the
   // snapshot's decision order. An answer names the same key as an answer from the card.
-  /** @param {Record<string, string>} t */
-  nextMove(t) {
+  /** @param {Record<string, string>} t @param {boolean} [joined] */
+  nextMove(t, joined = false) {
     const calls = this.cards.filter((c) => c.inFlight && !c.failed)
       .flatMap((card) => card.openDecisions.filter((d) => d.verb === "needs-decision")
         .map((request) => ({ card, request })));
@@ -2719,8 +2743,11 @@ export default class FmBoard extends View {
     const letter = (o, primary) => div().font_family(DATA_FONT).font_semibold()
       .text_color(primary ? t.solid_foreground : t.accent).child(o.label);
     return h_flex().id("next-move").relative().flex_none().flex_wrap().gap(14).items_center()
-      .pl(14 + CARD_BAR_PX).pr(12).py(10).rounded(8).bg(t.background).border(1).border_color(t.border)
-      .child(div().id("next-move-bar").absolute().left(0).top(0).bottom(0).w(CARD_BAR_PX).rounded_l(8).bg(t.blocked))
+      .pl(14 + CARD_BAR_PX).pr(12).py(10).bg(t.background)
+      .when(joined, (e) => e.border_b(1).border_color(t.border))
+      .when(!joined, (e) => e.rounded(8).border(1).border_color(t.border))
+      .child(div().id("next-move-bar").absolute().left(0).top(0).bottom(0).w(CARD_BAR_PX)
+        .when(!joined, (e) => e.rounded_l(8)).bg(t.blocked))
       .child(v_flex().flex_1().min_w(240).gap(5)
         .child(h_flex().gap(8).items_center().min_w(0)
           .child(h_flex().id("next-move-card").flex_1().min_w(0).gap(8).items_center().cursor_pointer()
@@ -4744,8 +4771,8 @@ export default class FmBoard extends View {
   // its right, and the chosen tab's content under it. Clicking the open tab folds the content away.
   // The Projects tab carries the count of Board requests firstmate has not handled yet, such as
   // Memos, so they stay in view whichever tab is open.
-  /** @param {Record<string, string>} t */
-  bottomGroup(t) {
+  /** @param {Record<string, string>} t @param {boolean} [joined] */
+  bottomGroup(t, joined = false) {
     const folded = this.collapsed.has(BOTTOM);
     const tab = (id, label, ...extra) => {
       const on = this.bottomTab === id;
@@ -4768,7 +4795,10 @@ export default class FmBoard extends View {
         : null))
       .child(tab("checks", "Checks", this.checks !== null && !this.checksFailed ? this.count(this.checks.length, t) : null))
       .child(div().flex_1().min_w(0).pb(6).child(this.footer(t)));
-    const el = this.frame(v_flex().id("bottom-group").flex_none().gap(8), t).child(strip);
+    const base = v_flex().id("bottom-group").flex_none().gap(8);
+    const el = (joined
+      ? base.px(8).pt(6).pb(folded ? 0 : 6).bg(t.background).border_t(1).border_color(t.border)
+      : this.frame(base, t)).child(strip);
     if (folded) return el;
     return el.child(this.bottomTab === "projects" ? this.projectsBody(t)
       : this.bottomTab === "checks" ? this.checksBody(t) : this.commandsBody(t));
@@ -4787,14 +4817,19 @@ export default class FmBoard extends View {
     return this.keys.is_focused() || this.focusedInputs.size > 0;
   }
 
-  // Matches the terminal pane's 1 px rounded perimeter frame so focus changes border color without layout shift.
-  panelFrame(el, t) {
+  // A 1px frame whose color follows focus without layout shift. Inside a rounded wrapper it is a
+  // full perimeter rounded 10 px. Where the panel joins the sheet divider it uses the sheet
+  // background with square left corners and keeps only the 1 px right edge (radius 10) for focus,
+  // avoiding a second left line next to the sheet divider or an extra top/bottom inset frame.
+  panelFrame(el, t, joined = joinsSheetDivider(layout(), layoutOptions())) {
     const focused = this.panelFocused();
     // gpui-kit offers no blur event on a FocusHandle; mouse_down_out and panel key_down can fire
     // before focus finishes leaving, so defer one tick to redraw with the updated panelFocused().
     const deferRedraw = (_e, cx) => { cx.timer.after(0, (later) => later.notify()); };
-    return v_flex().id("panel-frame").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.canvas)
-      .border(1).border_color(focused ? t.accent : t.border)
+    return v_flex().id("panel-frame").size_full().min_h(0)
+      .when(joined, (frame) => frame.rounded_r(10).border_r(1))
+      .when(!joined, (frame) => frame.rounded(10).border(1))
+      .overflow_hidden().bg(joined ? t.background : t.canvas).border_color(focused ? t.accent : t.border)
       .when(focused, (frame) => frame
         .on_mouse_down_out(deferRedraw)
         .on_key_down(deferRedraw))
@@ -4807,10 +4842,12 @@ export default class FmBoard extends View {
     this.tags = abbreviations(this.kanbanCards().map((c) => c.project).filter(Boolean), abbreviations(["firstmate", ...names]));
     this.updateColors(names);
     const t = theme();
-    if (!home()) return this.panelFrame(v_flex().id("home-required").size_full().bg(t.canvas).p(16)
+    const joined = joinsSheetDivider(layout(), layoutOptions());
+    const panelBg = joined ? t.background : t.canvas;
+    if (!home()) return this.panelFrame(v_flex().id("home-required").size_full().bg(panelBg).p(16)
       .child(v_flex().gap(8).p(16).rounded(8).bg(t.surface).border(1).border_color(t.border)
         .child(div().text_size(16).font_semibold().text_color(t.foreground).child("Firstmate home required"))
-        .child(div().text_size(13).text_color(t.muted).child("Set the home prop on this mod in your layout to the path of your firstmate home."))), t);
+        .child(div().text_size(13).text_color(t.muted).child("Set the home prop on this mod in your layout to the path of your firstmate home."))), t, joined);
     // terminals() is live data, so a worker starting or ending redraws the cards.
     this.liveWorkers = new Map(terminals().filter((x) => x.state === "live")
       .map((x) => [x.address, { labels: x.labels, status: x.status, pid: x.pid }]));
@@ -4850,7 +4887,8 @@ export default class FmBoard extends View {
         ? v_flex().id("board").overflow_y_scrollbar().track_scroll(this.boardScroll)
         : h_flex().id("board")).flex_1().min_h(0).gap(stacked ? 8 : 0)
           .children(this.shownColumns().map((c, i) => this.column(c, t, stacked, i === 0)));
-    const root = v_flex().id("root").size_full().bg(t.canvas).px(8).pt(2.5).pb(3).gap(6)
+    const root = v_flex().id("root").size_full().bg(panelBg)
+      .when(!joined, (e) => e.px(8).pt(2.5).pb(3).gap(6))
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .track_focus(this.keys)
       .on_key_down((e, cx) => {
@@ -4862,50 +4900,54 @@ export default class FmBoard extends View {
     const back = (el) => el.when(this.focusMode, (e) => e.opacity(FOCUS_DIM));
     if (this.cards) {
       const holds = this.waitingHolds();
-      root.child(this.todayStrip(t, holds, stacked));
-      const next = this.nextMove(t);
+      root.child(this.todayStrip(t, holds, stacked, joined));
+      const next = this.nextMove(t, joined);
       if (next) root.child(next);
     }
     if (this.filter && isChains) {
       root.child(h_flex().gap(6).items_center()
+        .when(joined, (e) => e.px(8).py(6).border_b(1).border_color(t.border))
         .child(div().text_size(this.fs(11)).text_color(t.muted).child(`Filter: ${this.filter}`))
         .child(this.button("filter-clear", "Clear", t, (cx) => { this.filter = null; cx.notify(); })));
     }
     const unavailableBanner = !isChains ? this.homeUnavailableBanner(t) : null;
-    root.child(this.frame(v_flex().flex_1().min_h(0).overflow_hidden().gap(6), t)
+    const boardWrap = v_flex().id("board-section").flex_1().min_h(0).overflow_hidden().gap(6);
+    root.child((joined ? boardWrap.px(8).py(6).bg(t.background) : this.frame(boardWrap, t))
       .child(this.searchRow(t, matches))
       .when(!isChains, (e) => e.child(this.kanbanProjectTabs(t)))
       .when(Boolean(unavailableBanner), (e) => e.child(unavailableBanner))
       .when(this.focusMode && !isChains, (e) => e.child(this.focusHint(t)))
       .when(narrowMod && inspectorShown, (e) => e.child(this.renderCompactInspector(activeComp, t)))
       .child(board))
-      .child(back(this.bottomGroup(t)));
+      .child(back(this.bottomGroup(t, joined)));
     if (this.viewer.root) {
       this.splitWasOpen = true;
       // The viewer sits on the Board's right behind a draggable divider. Closing the viewer
       // unmounts the split (dropping GPUI's keyed resizable state), so on_resize persists the
       // dragged width in localStorage for later opens and restarts; the Board half keeps
       // measuring its own width so the columns still stack when that half gets narrow.
-      return this.panelFrame(h_resizable("board-viewer-split").size_full().bg(t.canvas)
+      return this.panelFrame(h_resizable("board-viewer-split").size_full().bg(panelBg)
         .on_resize((sizes) => this.saveViewerWidth(sizes?.[1]))
         .child(resizable_panel().size_range(BOARD_MIN_PX).child(root))
         .child(resizable_panel().size(this.viewerWidth(modWidth)).size_range(VIEWER_MIN_PX)
-          .child(div().id("viewer-wrap").size_full().pl(4).pr(8).pt(2.5).pb(3)
+          .child(div().id("viewer-wrap").size_full().pl(4).pr(8)
+            .when(joined, (e) => e.py(6)).when(!joined, (e) => e.pt(2.5).pb(3))
             .on_size_change((size, cx) => { this.rightSplitWidth = size.width; cx.notify(); })
-            .child(this.viewer.render(t, (px) => this.fs(px), this.viewSources(this.viewProject))))), t);
+            .child(this.viewer.render(t, (px) => this.fs(px), this.viewSources(this.viewProject))))), t, joined);
     }
     if (!narrowMod && inspectorShown) {
       this.splitWasOpen = true;
-      return this.panelFrame(h_resizable("board-inspector-split").size_full().bg(t.canvas)
+      return this.panelFrame(h_resizable("board-inspector-split").size_full().bg(panelBg)
         .child(resizable_panel().size_range(BOARD_MIN_PX).child(root))
         .child(resizable_panel().size(this.inspectorWidth(modWidth)).size_range(VIEWER_MIN_PX)
-          .child(div().id("inspector-wrap").size_full().pl(4).pr(8).pt(2.5).pb(3)
+          .child(div().id("inspector-wrap").size_full().pl(4).pr(8)
+            .when(joined, (e) => e.py(6)).when(!joined, (e) => e.pt(2.5).pb(3))
             .on_size_change((size, cx) => { this.rightSplitWidth = size.width; cx.notify(); })
-            .child(this.renderInspector(activeComp, t)))), t);
+            .child(this.renderInspector(activeComp, t)))), t, joined);
     }
     this.splitWasOpen = false;
     this.rightSplitWidth = 0;
-    return this.panelFrame(root, t);
+    return this.panelFrame(root, t, joined);
   }
 
   // Restores the last dragged viewer width (clamped to keep the Board half usable), or starts

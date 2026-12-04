@@ -1,14 +1,64 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, checking } from "herdr";
+import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
+import { spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, layoutOptions, settings } from "herdr";
 
-function find(node, id) {
+const SIDEBAR = { id: "sidebar" };
+const MARGIN = { id: "sheet-left-margin" };
+const DEFAULT_SIDEBAR_WIDTH = 268;
+const TAB_HEIGHT = 35;
+
+/** @param {unknown} width @returns {width is number} */
+const expanded = (width) => typeof width === "number" && width >= 160;
+const railWidth = () => window()?.platform === "macos" ? 76 : 44;
+const sidebarMode = () => layoutOptions()?.sidebar_button === "hide" ? "hide" : "rail";
+/** @param {unknown} [name] */
+const sidebarWidthKey = (name = shared("layout")) => JSON.stringify(["sidebar.width", typeof name === "string" ? name : null]);
+/** @param {number} px */
+const resizeSidebar = (px) => run("layout.resize", { ...SIDEBAR, px });
+// A hidden sidebar leaves the sheet at the window's edge, so a margin takes its place.
+// Both changes go out together: one resize for the terminals, not two.
+const hideSidebar = () => { run("layout.hide", SIDEBAR); run("layout.show", MARGIN); };
+const showSidebar = () => { run("layout.show", SIDEBAR); run("layout.hide", MARGIN); };
+
+/** @param {any} node @param {string} id @returns {any} */
+function findNode(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
-    const found = find(child, id);
+    const found = findNode(child, id);
     if (found) return found;
   }
   return null;
+}
+
+/** @param {any} root @param {any} sidebar */
+function rememberWidth(root, sidebar) {
+  if (!sidebar || (!sidebar.hidden && expanded(sidebar.size?.px))) return;
+  const key = sidebarWidthKey();
+  if (expanded(shared(key))) return;
+  const source = root?.cloned_from?.name;
+  const inherited = [
+    sidebar.size?.px,
+    source ? shared(sidebarWidthKey(source)) : null,
+    shared("sidebar.width"),
+  ].find(expanded);
+  if (inherited !== undefined) setShared(key, inherited);
+}
+
+function toggleSidebar() {
+  const root = layout();
+  const sidebar = findNode(root, SIDEBAR.id);
+  if (!sidebar) return;
+  const width = sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+  if (sidebar.hidden || !expanded(width)) {
+    rememberWidth(root, sidebar);
+    const remembered = shared(sidebarWidthKey());
+    resizeSidebar(expanded(width) ? width : expanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
+    if (sidebar.hidden) showSidebar();
+    return;
+  }
+  setShared(sidebarWidthKey(), width);
+  if (sidebarMode() === "hide") hideSidebar();
+  else resizeSidebar(railWidth());
 }
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
@@ -29,15 +79,95 @@ function label(tab, lead) {
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
+// Black or white text, whichever reads better on a program's background.
+/** @param {string} hex @returns {string} */
+function inkOn(hex) {
+  /** @param {number} v */
+  const lin = (v) => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  const [r, g, b] = [1, 3, 5].map((i) => lin(parseInt(hex.slice(i, i + 2), 16)));
+  const light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return (light + 0.05) / 0.05 >= 1.05 / (light + 0.05) ? "#000000" : "#ffffff";
+}
+
+/** @param {string} background @param {string} foreground @param {number} weight @returns {string} */
+function mix(background, foreground, weight) {
+  return "#" + [1, 3, 5].map((i) => {
+    const base = parseInt(background.slice(i, i + 2), 16);
+    const ink = parseInt(foreground.slice(i, i + 2), 16);
+    return Math.round(base + (ink - base) * weight).toString(16).padStart(2, "0");
+  }).join("");
+}
+
+/** @param {any} panel @param {any} body @returns {string | null} */
+function shownPanel(panel, body) {
+  return panel && !panel.hidden ? body?.active ?? null : null;
+}
+
+/** @returns {Record<string, string | null>} */
+function savedPanels() {
+  try {
+    const panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    if (panels && typeof panels === "object" && !Array.isArray(panels)) return panels;
+  } catch {}
+  return {};
+}
+
 export default class Tabs extends View {
   init() {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
-    this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+  }
+
+  /** @param {string} space @param {string | null} value */
+  savePanel(space, value) {
     if (checking()) return;
-    try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
-    if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
+    const panels = savedPanels();
+    if (panels[space] === value) return;
+    localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
+  }
+
+  /** @param {string | null} value @param {any} [cx] */
+  showPanel(value, cx) {
+    const pending = { want: value, until: Date.now() + 1000 };
+    this.pending = pending;
+    // The commands and a reset can both land before the next paint.
+    cx?.timer?.after(1000, (cx) => {
+      if (this.pending !== pending) return;
+      this.pending = null;
+      cx.notify();
+    });
+    if (value) {
+      run("layout.select", { stack: "panel-body", child: value });
+      run("layout.show", { id: "panel" });
+    } else {
+      run("layout.hide", { id: "panel" });
+    }
+  }
+
+  /** @param {import("herdr").SpaceInfo | undefined} space @param {string | null} value @param {any} [cx] */
+  choosePanel(space, value, cx) {
+    if (space) this.savePanel(space.id, value);
+    this.showPanel(value, cx);
+  }
+
+  /** @param {any} sidebar */
+  syncSidebar(sidebar) {
+    const previous = this.sidebarMode;
+    const mode = this.sidebarMode = sidebarMode();
+    if (!sidebar) return;
+
+    const width = sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+    // Only on a switch from rail, or while hidden: a visible sidebar being dragged narrow is the user's.
+    if (mode === "hide" && !expanded(width) && (previous === "rail" || sidebar.hidden)) {
+      if (previous === "rail" && !sidebar.hidden) hideSidebar();
+      const remembered = shared(sidebarWidthKey());
+      resizeSidebar(expanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
+    } else if (mode === "rail" && previous === "hide" && sidebar.hidden) {
+      if (expanded(width)) setShared(sidebarWidthKey(), width);
+      resizeSidebar(railWidth());
+      showSidebar();
+    }
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
@@ -69,20 +199,22 @@ export default class Tabs extends View {
     run(dir > 0 ? "tab.prev" : "tab.next");
   }
 
-  // The side panel is remembered per space: switching shows that space's choice
-  // (closed if it never had one), and opening or closing it records it.
-  syncPanel(space, panel, body, enabled) {
+  // The side panel is remembered per space: switching (or mounting a space with
+  // a saved choice) restores that space's choice, and opening or closing records it.
+  /** @param {import("herdr").SpaceInfo | undefined} space @param {any} panel @param {any} body @param {string[]} enabled @param {any} [cx] */
+  syncPanel(space, panel, body, enabled, cx) {
     if (checking() || !space || !panel) return;
-    const now = panel.hidden ? null : body?.active ?? null;
+    const now = shownPanel(panel, body);
+    const panels = savedPanels();
+    const stored = panels[space.id];
     if (space.id !== this.space) {
       const first = this.space === undefined;
-      this.space = space.id; this.pending = null;
-      if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
+      this.space = space.id;
+      this.pending = null;
+      if (!first || Object.hasOwn(panels, space.id)) {
+        const want = enabled.includes(stored) ? stored : null;
         if (want !== now) {
-          this.pending = { want, until: Date.now() + 1000 };
-          if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
-          else run("layout.hide", { id: "panel" });
+          this.showPanel(want, cx);
           return;
         }
       }
@@ -92,81 +224,155 @@ export default class Tabs extends View {
       if (this.pending.want !== now && Date.now() < this.pending.until) return;
       this.pending = null;
     }
-    if (this.panels[space.id] === now) return;
-    this.panels[space.id] = now;
-    localStorage.setItem("panels", JSON.stringify(this.panels));
+    // Keep choices for panels available in a different composition.
+    if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
+      this.savePanel(space.id, now);
+    }
   }
 
-  render() {
+  /** @param {any} [cx] */
+  render(cx) {
     const t = theme();
-    const space = spaces().find(p => p.active);
+    const space = spaces().find((p) => p.active);
     const shown = space?.tabs ?? [];
-    const active = shown.findIndex(tab => tab.active);
+    const active = shown.findIndex((tab) => tab.active);
     const selected = shown[active]?.id;
+    const allPanes = panes();
+    const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
+    if (!checking()) {
+      rememberWidth(root, sidebar);
+      this.syncSidebar(sidebar);
+      // With the sidebar gone the sheet would touch the window's edge: give it the same margin as on the right.
+      const leftMargin = findNode(root, MARGIN.id);
+      if (leftMargin && Boolean(leftMargin.hidden) === Boolean(sidebar?.hidden)) {
+        run(sidebar?.hidden ? "layout.show" : "layout.hide", MARGIN);
+      }
+    }
+    // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
+    const zoom = Number(settings()?.zoom) || 1;
+    const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
+      ? Math.max(0, (root.traffic_lights[0] + 64) / zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
+      : 0;
     if (selected !== this.selected || active !== this.selectedIndex) {
       /** @type {string | undefined} */
       this.selected = selected;
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
+    const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+    // The PR panel exists only where the layout gives the PR viewer a slot in the panel stack.
+    const hasPr = Boolean(body?.children?.some((c) => c?.id === "pr"));
+    const basePanels = Array.isArray(shared("workspace.panels")) ? shared("workspace.panels") : ["files", "changes"];
+    const enabled = [...basePanels, "board", ...(hasPr ? ["pr"] : [])];
+    const panelButtons = [
+      ...(hasPr ? [["pr", "PR", "mods/fm-tabs/pr.svg", 52]] : []),
+      ["board", "Board", "mods/fm-tabs/board.svg", 72],
+      ...(enabled.includes("files") ? [["files", "Files", "mods/files/file.svg", 64]] : []),
+      ...(enabled.includes("changes") ? [["changes", "Changes", "mods/changes/changes.svg", 86]] : []),
+    ];
+    const windows = w?.platform === "windows";
+    const rowWidth = (this.rowWidth ?? Infinity) / zoom;
+    const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
+    const restore = sidebar?.hidden ? 28 : 0;
+    const compact = rowWidth - Math.max(11, lightsPadding) - 12 - captions - restore - 28 < 90;
+    const left = Math.max(compact ? 4 : 11, lightsPadding);
+    const right = compact ? 4 : 12;
+    const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
+    const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
+    // Keep room for the active tab before giving any of it to the panels.
+    const panelWidths = panelButtons.reduce((sum, entry) => sum + Number(entry[3]), 0);
+    const iconWidths = panelButtons.length * 32;
+    const panelLabels = tabRoom >= 110 + panelWidths;
+    const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
+    const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
+    const narrowTab = tabWidth < 145;
+
     const stop = (_e, cx) => cx.stop_propagation();
-    const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-      .on_mouse_down("left", stop).on_click(action).child(label);
+    const button = (id, icon, tooltip, action, round = false, size = round ? 22 : 28) => div().id(id).size(size).flex_none().flex().items_center().justify_center()
+      .rounded(round ? size / 2 : 6).when(round, (el) => el.bg(t.raised)).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .accessibility_label(tooltip).tooltip(tooltip).on_mouse_down("left", stop).on_click(action).child(icon);
+    // A full-screen program that paints its own background (black, say) fills the sheet under the
+    // active tab: the tab takes that color too, so it still reads as part of the sheet.
+    const onSheet = allPanes.filter((p) => p.tab === selected);
+    const rawSheetColor = (onSheet.find((p) => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
+    const sheetColor = typeof rawSheetColor === "string" && /^#[0-9a-f]{6}$/i.test(rawSheetColor) ? rawSheetColor : null;
+    const sheetInk = sheetColor && inkOn(sheetColor);
+    const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
+    const foot = (side) => svg(`mods/sheet-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
     const item = (c, i) => {
-      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
+      const lead = allPanes.find((p) => p.tab === c.id && p.program?.agent) ?? allPanes.find((p) => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
-      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
+      const programSheet = c.active && sheetColor;
+      const ink = c.active ? sheetInk ?? t.foreground : t.muted;
+      const squeeze = c.active && narrowTab;
+      const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         // A rename or status dot on this or an earlier tab can push the active one out.
-        .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
-        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover))
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+        .when(i <= active, (el) => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
+        .when(c.active, (el) => el.bg(sheetColor ?? t.background).font_medium()
+          .when(Number.isFinite(tabWidth), (tabEl) => tabEl.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
+        .when(!programSheet, (el) => el.hover((s) => s.bg(t.hover)))
+        .text_color(ink)
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
-          if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
+          if (from && from !== c.id && shown.some((tab) => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
-        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
-        .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+        .when(Boolean(program?.icon), (el) => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
+          .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
+        .child(div().min_w(0).max_w(170).truncate().child(name))
+        .when(!squeeze && Boolean(c.zoomed), (el) => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
+        .when(!squeeze && c.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(!squeeze && (c.status === "blocked" || c.status === "done"), (el) => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(c.active && !squeeze, (el) => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover((s) => s.text_color(ink))
+          .accessibility_label("Close tab").tooltip("Close tab")
+          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+      return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
+        .when(c.active && !compact, (el) => el.px(9))
+        .child(tab)
+        .when(c.active && !compact, (el) => el.child(foot("left").left(0)))
+        .when(c.active && !compact, (el) => el.child(foot("right").right(0)));
     };
-    const root = layout(), sidebar = find(root, "sidebar"), w = window();
-    // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
-    const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
-      ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
-      : 10;
-    const panel = find(root, "panel"), body = find(root, "panel-body");
-    // The PR panel exists only where the layout gives the PR viewer a slot in the panel stack.
-    const hasPr = Boolean(body?.children?.some((c) => c?.id === "pr"));
-    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), "board", ...(hasPr ? ["pr"] : [])];
-    this.syncPanel(space, panel, body, enabled);
-    const panelButton = (id, label, icon) => {
+    this.syncPanel(space, panel, body, enabled, cx);
+    const panelButton = (id, title, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
-      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
-        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click(() => {
-          if (on) run("layout.hide", { id: "panel" });
-          else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
-        }).child(svg(icon).size(14)).child(label);
+      return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
+        .accessibility_label(title).when(!panelLabels, (el) => el.tooltip(title))
+        .text_size(12.5).when(on, (el) => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
+        .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop)
+        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, (el) => el.child(title));
     };
-    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+    const windowIcon = (name) => svg(`mods/fm-tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
+    const captionSize = compact ? 20 : windows ? 28 : 22;
+    return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
+      .on_size_change(({ width }, cx) => {
+        if (width === this.rowWidth) return;
+        this.rowWidth = width;
+        cx.notify();
+      })
+      .on_window_mouse_move((e) => { if (e.pressed_button !== "left") this.pressed = null; })
       .on_mouse_up("left", () => { this.pressed = null; })
-      .on_scroll_wheel(e => this.wheel(e))
-      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
-        .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
-        .children(shown.map(item)))
-      .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
-      .when(hasPr, el => el.child(panelButton("pr", "PR", "mods/fm-tabs/pr.svg")))
-      .child(panelButton("board", "Board", "mods/fm-tabs/board.svg"))
-      .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
-      .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-      .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/fm-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
-        .child(button("maximize", w.platform === "windows" ? svg(`mods/fm-tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
-        .child(button("close-window", w.platform === "windows" ? svg("mods/fm-tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));
+      .on_scroll_wheel((e) => this.wheel(e))
+      .when(Boolean(sidebar?.hidden), (el) => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+        .child(Button.new("restore-sidebar").size(28).flex_none().flex().items_center().justify_center().rounded(6)
+          .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).focus((s) => s.bg(t.selected))
+          .accessibility_label("Show sidebar").tooltip("Show sidebar").on_mouse_down("left", stop)
+          .on_click(toggleSidebar).child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
+      .child(div().relative().flex_initial().min_w(0).h_full()
+        .child(h_flex().id("tab-scroll").h_full().items_end().overflow_x_scroll().track_scroll(this.scroll)
+          .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
+          .children(shown.map(item)))
+        .when(shown.length > 0, (el) => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
+      .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
+        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
+      .child(div().flex_1())
+      .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+        .when(panelIcons, (el) => el.children(panelButtons.map(([id, title, icon]) => panelButton(String(id), String(title), String(icon)))))
+        .when(w?.buttons, (el) => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
+          .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
+          .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))
+          .child(button("close-window", windowIcon("close"), "Close window", () => run("window.close"), !windows, captionSize)))));
   }
 }

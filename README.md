@@ -1,7 +1,7 @@
 # Firstmate for Herdr
 
 A Herdr layout with a Firstmate task board, read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
-Requires Herdr 0.1.18 or later (for terminal `link_handlers`).
+Requires Herdr 0.1.20 or later (for the `sheet-*` layout mods, layout options, and terminal `link_handlers`).
 It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools.
 The optional Projects remote lookup and the tests also need Python 3.
 
@@ -42,7 +42,7 @@ The Board is reached through the separate leader-key mod (herdr-leader-keys): `C
 }
 ```
 
-When the Board or one of its inputs holds keyboard focus, `fm-board` outlines its full perimeter with a 1px `accent` border (radius `10`, matching the terminal pane over the unfocused `border` outline with no layout shift). The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
+When the Board or one of its inputs holds keyboard focus, `fm-board` outlines its full perimeter with a 1px `accent` border (radius `10`, switching over its unfocused `border` outline with no layout shift). The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
 
 The board uses the Ledger look it shares with the separate PR viewer mod: hairline-ruled headings, columns split by hairlines, a status-colored bar on each card's left edge, and Geist Mono for counts and ids.
 A Today strip counts what was done today, what waits on you, what is working, what is ready to land (unmerged PRs and finished local-only branches waiting for landing approval), and what is blocked. Below it, a NEXT MOVE band appears only while in-flight work waits on an open decision, showing that decision with its options as answer drafts. Its first line names the card the decision belongs to, and clicking it brings that card into view on the board.

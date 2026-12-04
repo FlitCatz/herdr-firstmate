@@ -13,6 +13,7 @@ import {
   parseChatAsks,
   parseHcSendResult,
   resolveHomeFromLayout,
+  resolveHomes,
 } from "../mods/fm-decisions/state.js";
 
 const repoRoot = new URL("..", import.meta.url);
@@ -292,6 +293,7 @@ async function mountDecisions({
   files = null,
   layoutObj = null,
   home = "/fictional/firstmate",
+  homes = undefined,
   overlayId = "overlay-decisions-1",
   checkMode = false,
   terminalId = "t-firstmate",
@@ -313,6 +315,7 @@ async function mountDecisions({
   const execCalls = [];
   const readCalls = [];
   const watches = [];
+  const timers = [];
   let keyboard = null;
   const setKeyboard = (to) => {
     const left = keyboard;
@@ -334,7 +337,11 @@ async function mountDecisions({
     },
     timer: {
       every() { return { cancel() {} }; },
-      after() { return { cancel() {} }; },
+      after(ms, callback) {
+        const timer = { ms, fire: () => callback(cx), cancel() { timer.cancelled = true; } };
+        timers.push(timer);
+        return timer;
+      },
     },
     focus_handle() {
       return {
@@ -428,7 +435,7 @@ async function mountDecisions({
     ScrollHandle: { new: () => { const calls = []; return { calls, scroll_to_item: (i) => { calls.push(i); } }; } },
     TextareaState: { new: () => textareaState },
     Textarea: { new: makeElement },
-    props: () => ({ home, overlay: overlayId }),
+    props: () => ({ home, homes, overlay: overlayId }),
     checking: () => checkMode,
     layout: () => layoutObj,
     theme: () => theme,
@@ -509,6 +516,7 @@ async function mountDecisions({
     execCalls,
     readCalls,
     watches,
+    timers,
     isTextareaReleased: () => textareaReleased,
     setNextFiles: (arr) => { fileQueue = [...arr]; },
     typeFreeText: (text) => {
@@ -1184,6 +1192,187 @@ test("FmDecisions resolves home in props > layout > blank public-safe default or
   await none.flush();
   assert.deepEqual(none.readCalls, []);
   assert.deepEqual(none.execCalls, []);
+});
+
+const maple = { id: "maple", label: "Maple", path: "/fictional/maple" };
+const cedar = { id: "cedar", label: "Cedar", path: "/fictional/cedar" };
+const asksFile = (home) => `${home.path}/state/chat-asks.json`;
+const boardLayout = (props) => ({
+  children: [{ children: [{ content: { mod: "fm-board", props } }] }],
+});
+
+test("FmDecisions uses valid popup homes before layout homes and falls back to the legacy home", async () => {
+  const cases = [
+    {
+      homes: [null, { ...cedar, path: "relative" }, { ...cedar, path: "/fictional/control\n" + "path" },
+        { ...cedar, id: "invalid key" }, { ...cedar, label: " " },
+        { ...cedar, label: " Cedar ", path: " /fictional/cedar/// " }, maple,
+        { ...maple, id: "duplicate-path" }, { ...maple, path: "/fictional/duplicate-id" }],
+      layoutObj: boardLayout({ homes: [{ id: "birch", label: "Birch", path: "/fictional/birch" }] }),
+      expected: [cedar, maple],
+    },
+    {
+      homes: [{ ...cedar, path: "relative" }],
+      layoutObj: boardLayout({ homes: [maple, cedar], home: "/fictional/legacy-board" }),
+      expected: [maple, cedar],
+    },
+    {
+      homes: [],
+      layoutObj: boardLayout({ homes: [maple] }),
+      expected: [maple],
+    },
+    {
+      home: "",
+      layoutObj: {
+        children: [
+          { content: { mod: "herdr-context-meter", props: { firstmate_home: "/fictional/meter" } } },
+          ...boardLayout({ homes: [null], home: "/fictional/legacy-board" }).children,
+        ],
+      },
+      expected: [{ path: "/fictional/legacy-board" }],
+    },
+  ];
+  for (const { expected, ...config } of cases) {
+    const app = await mountDecisions({ ...config, file: makeChatAsksJson([makeAsk()]) });
+    assert.deepEqual(app.readCalls, expected.map(asksFile));
+    assert.deepEqual(app.watches.map((watch) => watch.dir), expected.map(({ path }) => `${path}/state`));
+    const labels = app.render().filter(({ id }) => id.startsWith("decision-home-")).map(({ text }) => text);
+    assert.deepEqual(labels, expected.length > 1 ? expected.map(({ label }) => label) : []);
+  }
+  const [localDefault] = resolveHomes({}, null, " /fictional/local-default/// ");
+  assert.equal(localDefault?.homePath, "/fictional/local-default");
+});
+
+test("FmDecisions watches each home independently and keeps healthy rows across missing, corrupt, and restored peer files", async () => {
+  const sources = new Map([
+    [asksFile(maple), null],
+    [asksFile(cedar), makeChatAsksJson([makeAsk({ question: "Healthy ask" })])],
+  ]);
+  const app = await mountDecisions({
+    homes: [maple, cedar],
+    readHandler: (path) => sources.get(path),
+  });
+  const cedarId = "decision-row-cedar/ask-cost-edit";
+  const mapleId = "decision-row-maple/ask-cost-edit";
+  const notifyMaple = async (content) => {
+    sources.set(asksFile(maple), content);
+    app.watches.findLast(({ dir }) => dir === `${maple.path}/state`).trigger([asksFile(maple)]);
+    await app.flush();
+  };
+
+  assert.ok(app.byId(cedarId));
+  assert.equal(app.byId(mapleId), undefined);
+  assert.equal(app.byId("decisions-error-maple"), undefined);
+
+  await notifyMaple(makeChatAsksJson([makeAsk({ question: "Maple ask" })]));
+  assert.ok(app.byId(mapleId));
+  assert.ok(app.byId(cedarId));
+  await notifyMaple("{bad json");
+  assert.match(app.byId("decisions-error-maple")?.text, /Maple/);
+  assert.equal(app.byId(mapleId), undefined);
+  assert.ok(app.byId(cedarId));
+  app.press("j");
+  assert.equal(app.view.listScroll.calls.at(-1), 1, "keyboard scroll reaches the row below the error");
+  app.press("enter");
+  assert.equal(app.byId("decision-home-detail")?.text, "Cedar");
+  assert.equal(app.byId("detail-title")?.text, "Healthy ask");
+  app.press("backspace");
+
+  await notifyMaple(makeChatAsksJson([makeAsk({ question: "Restored ask" })]));
+  assert.match(app.byId(mapleId)?.text, /Restored ask/);
+  assert.equal(app.byId("decisions-error-maple"), undefined);
+  assert.deepEqual(app.readCalls, [asksFile(maple), asksFile(cedar), asksFile(maple), asksFile(maple), asksFile(maple)]);
+  app.press("escape");
+  assert.equal(app.watches[1].cancelled, true);
+  assert.equal(app.watches.at(-1).cancelled, true);
+});
+
+test("FmDecisions displays ready homes before a peer read times out and ignores its late result", async () => {
+  let finishMaple;
+  const delayed = new Promise((resolve) => { finishMaple = resolve; });
+  const app = await mountDecisions({
+    homes: [maple, cedar],
+    readHandler: (path) => path === asksFile(maple) ? delayed : makeChatAsksJson([makeAsk()]),
+  });
+  assert.ok(app.byId("decision-row-cedar/ask-cost-edit"));
+  assert.equal(app.byId("decision-row-maple/ask-cost-edit"), undefined);
+  assert.equal(app.byId("decisions-error-maple"), undefined);
+  const timeout = app.timers.find(({ ms, cancelled }) => ms === 15000 && !cancelled);
+  assert.ok(timeout, "the pending read has a deadline");
+  timeout.fire();
+  assert.match(app.byId("decisions-error-maple")?.text, /Maple/);
+  finishMaple(makeChatAsksJson([makeAsk()]));
+  await app.flush();
+  assert.equal(app.byId("decision-row-maple/ask-cost-edit"), undefined);
+  assert.ok(app.byId("decision-row-cedar/ask-cost-edit"));
+});
+
+test("identical questions keep separate drafts and send only to the verified live chat of the chosen home", async () => {
+  const chats = [
+    { home: maple, address: "t-maple", pid: 3100, holder: 3111 },
+    { home: cedar, address: "t-cedar", pid: 4200, holder: 4222 },
+  ];
+  const questions = makeChatAsksJson([makeAsk()]);
+  for (const scenario of ["working", "no-matching-terminal", "cleared", "peer-corrupt"]) {
+    const sources = new Map([[asksFile(maple), questions], [asksFile(cedar), questions]]);
+    const app = await mountDecisions({
+      homes: [maple, cedar],
+      readHandler: (path) => sources.get(path),
+      execHandler: (cmd, args) => {
+        const result = (body) => ({ code: 0, stdout: JSON.stringify(body), stderr: "" });
+        if (cmd === "/usr/bin/env" && args[2] === "ready") {
+          const chat = chats.find(({ home }) => args[0] === `FM_HOME=${home.path}`);
+          assert.ok(chat);
+          assert.equal(args[1], `${chat.home.path}/bin/fm-inbox.sh`);
+          return result({ lock: { state: "held", live_harness: true, pid: chat.holder } });
+        }
+        if (cmd === "hc" && args[0] === "ls") {
+          const live = scenario === "no-matching-terminal" ? chats.slice(0, 1) : chats;
+          return result({ terminals: live.map(({ address }) => ({ address, state: "live" })) });
+        }
+        if (cmd === "hc" && args[0] === "get") {
+          const { address, pid, holder } = chats.find((chat) => chat.address === args.at(-1));
+          return result({ address, state: "live", pid, foreground: { pid: holder }, status: { state: "working" } });
+        }
+        if (cmd === "ps") return { code: 0, stdout: "1\n", stderr: "" };
+        if (cmd === "hc" && args[0] === "send") return result({ turn: 4, status: "working", started: false });
+        return undefined;
+      },
+    });
+
+    app.press("1");
+    assert.equal(app.byId("decision-home-detail")?.text, "Maple");
+    app.byId("decision-free-choice").click({}, app.cx);
+    app.typeFreeText("Maple's unsent reply");
+    app.byId("decision-back").click({}, app.cx);
+    app.press("2");
+    assert.equal(app.byId("decision-home-detail")?.text, "Cedar");
+    assert.equal(app.textareaState.value(), "", scenario);
+    assert.equal(app.byId("decision-send-submit")?.click, null, scenario);
+    app.press("b");
+
+    if (scenario === "cleared") sources.set(asksFile(cedar), null);
+    if (scenario === "peer-corrupt") {
+      sources.set(asksFile(maple), "{bad json");
+      app.watches[0].trigger([asksFile(maple)]);
+      await app.flush();
+    }
+    app.press("enter");
+    await app.flush();
+    assert.deepEqual(app.execCalls.filter(({ cmd }) => cmd === "/usr/bin/env").map(({ args }) => [...args]), [
+      [`FM_HOME=${cedar.path}`, `${cedar.path}/bin/fm-inbox.sh`, "ready"],
+    ], scenario);
+    const sendCalls = app.execCalls.filter(({ cmd, args }) => cmd === "hc" && args[0] === "send").map(({ args }) => [...args]);
+    if (scenario === "no-matching-terminal" || scenario === "cleared") {
+      assert.deepEqual(sendCalls, [], scenario);
+      assert.deepEqual(app.closedOverlays, [], scenario);
+      assert.match(app.byId("decision-action-error")?.text, /nothing was sent/, scenario);
+    } else {
+      assert.deepEqual(sendCalls, [["send", "--json", "--", "t-cedar", "[Chat answer] ask-cost-edit: B Side-panel form"]], scenario);
+      assert.deepEqual(app.closedOverlays, ["overlay-decisions-1"], scenario);
+    }
+    assert.equal(app.readCalls.at(-1), asksFile(cedar));
+  }
 });
 
 test("FmDecisions supports free-text-only asks and closes cleanly after sending", async () => {

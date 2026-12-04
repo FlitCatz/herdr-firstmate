@@ -159,7 +159,7 @@ async function mountBoard({
     focused: () => null,
     nextCommand: () => Promise.resolve(null),
     run: () => {},
-    layout: () => null,
+    layout: () => null, layoutOptions: () => ({}),
     setShared: () => {},
     appHome: () => "/fictional/herdr-home",
     localStorage: store,

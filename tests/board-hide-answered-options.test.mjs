@@ -96,7 +96,7 @@ async function mountBoard({ snapshot = cloneSnapshot(), ui = {} } = {}) {
     focused: () => null,
     nextCommand: () => Promise.resolve(null),
     run: () => {},
-    layout: () => null,
+    layout: () => null, layoutOptions: () => ({}),
     setShared: () => {},
     appHome: () => "/fictional/herdr-home",
     localStorage: { getItem: () => null, setItem() {} },

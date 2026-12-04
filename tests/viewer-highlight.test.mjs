@@ -207,12 +207,13 @@ test("FolderViewer highlights Files view with Herdr theme tokens, keeps Git stat
   v.view.target("/repo", "repo", v.cx);
   await v.settle();
 
-  // Files list keeps Git status marks and renders the Files label but no Changes tab.
+  // Files list keeps Git status marks and header controls, omitting both the Changes tab and static Files pill.
   let rendered = v.render();
   assert.equal(v.view.marks["app.ts"], "M");
   assert.ok(rendered.ids.includes("vf-app.ts"));
   assert.ok(!rendered.ids.includes("vt-changes"));
-  assert.ok(rendered.ids.includes("vt-files"));
+  assert.ok(!rendered.ids.includes("vt-files"));
+  assert.ok(rendered.ids.includes("vt-close"));
 
   // Files view opens the file in a read-only Editor colored from the theme token table.
   v.view.showFile("app.ts", v.cx, THEME);

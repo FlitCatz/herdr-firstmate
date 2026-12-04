@@ -76,7 +76,7 @@ async function mountProjects() {
     props: () => ({ home: HOME, snapshot_file: snapshotFile, collapsed: [], ui: { bottomTab: "projects" } }),
     checking: () => false, theme: () => theme, settings: () => ({ font_size: 14 }),
     terminals: () => [], focused: () => null, nextCommand: () => Promise.resolve(null),
-    run: () => {}, layout: () => null, setShared: () => {}, appHome: () => "/fictional/herdr-home",
+    run: () => {}, layout: () => null, layoutOptions: () => ({}), setShared: () => {}, appHome: () => "/fictional/herdr-home",
     localStorage: { getItem: () => undefined, setItem() {} },
     readTextFile: async (file) => {
       if (file === snapshotFile) return JSON.stringify(snapshot);

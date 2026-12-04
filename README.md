@@ -1,7 +1,7 @@
 # Firstmate for Herdr
 
 A Herdr layout with a Firstmate task board, independent chat-questions decision popup (`fm-decisions`), read-only Files viewer, read-only Markdown terminal-link viewer, and tab bar with PR and Board buttons.
-Requires Herdr 0.1.18 or later (for terminal `link_handlers`).
+Requires Herdr 0.1.20 or later (for the `sheet-*` layout mods, layout options, and terminal `link_handlers`).
 It requires a Firstmate installation and home containing its `bin/`, `data/`, `state/`, and `projects/` folders, plus `hc` and the usual Unix command-line tools.
 The optional Projects remote lookup and the tests also need Python 3.
 
@@ -17,17 +17,30 @@ To add it using Herdr's sharing steps:
 
 ## Keyboard shortcuts
 
-`fm-board` sets `"focusable": true` in `mod.json` and accepts the `focus` command (`fm-board.focus`, or `pane.go` onto the visible Board panel) to move keyboard focus onto the Board:
+`fm-board` sets `"focusable": true` in `mod.json` and accepts the `focus` command (`fm-board.focus`, or `pane.go` onto the visible Board panel) to move keyboard focus onto the Board and the `search` command (`fm-board.search`) to focus `Search tasks`:
 
 - `j` / `k` or `Down` / `Up`: in Kanban, move selection up and down within the current column and stop at its ends (in Chains and Focus mode, move across drawn cards / decision cards)
 - `h` / `l` or `Left` / `Right`: in Kanban, move selection to the previous / next non-empty expanded column at the same row (or its last card when shorter), skipping collapsed and empty columns
 - `Enter`: in Kanban, fold or unfold the selected card like its header; in Chains, open its detail (outside Focus mode, `Enter` never drafts an answer)
+- `/`: in Kanban or Chains (outside Focus mode), focus the `Search tasks` field (`Esc` from search clears any search text/query and returns focus to the Board)
 - `?`: put the selected card (or, in Focus mode, the selected call) into the Firstmate input, like its question-mark icon
 - `o`: open the selected card's worker terminal
 - `f`: toggle Focus mode across decision cards in Kanban (inside Focus mode, `Enter` still drafts the recommended option)
 - `Esc`: close what is open on the Board first (Kanban Home menu, Kanban Projects menu, Files viewer, Focus mode, Dependency Inspector / Chains detail, or NEXT MOVE ring); press `Esc` again when nothing is open to return focus to the terminal (`pane.focus`)
 
-The Board is reached through the separate leader-key mod (herdr-leader-keys): `Ctrl+Space` then `b` runs `layout.select` to show the Board panel and then the Board's key command `fm-board.focus`. The leader keeps every terminal key, including `Ctrl+B`, free for the terminal.
+The Board is reached through the separate leader-key mod (herdr-leader-keys): `Ctrl+Space` then `b` runs `layout.select` to show the Board panel and then the Board's key command `fm-board.focus`. The leader keeps every terminal key, including `Ctrl+B`, free for the terminal. `herdr-leader-keys` loads bindings from its `config.json` without source edits, so a configured binding can also open the Board and focus `Search tasks` (because `<mod>.<command>` reaches shown copies, `layout.select` and `layout.show` run before `fm-board.search`):
+
+```json
+{
+  "key": "/",
+  "label": "Board search",
+  "actions": [
+    { "command": "layout.select", "args": { "stack": "panel-body", "child": "board" } },
+    { "command": "layout.show", "args": { "id": "panel" } },
+    { "command": "fm-board.search" }
+  ]
+}
+```
 
 ### Chat questions decision popup (`fm-decisions`)
 
@@ -50,7 +63,7 @@ Pressing `Cmd+K` again closes the popup.
 
 ### Board focus and look
 
-When the Board or one of its inputs holds keyboard focus, `fm-board` outlines its full perimeter with a 1px `accent` border (radius `10`, matching the terminal pane over the unfocused `border` outline with no layout shift). The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
+When the Board or one of its inputs holds keyboard focus, `fm-board` outlines it with a 1px `accent` border (a full perimeter with radius `10` in gap-enabled and standalone layouts; in the Firstmate sheet with Pane gaps Off it uses the sheet background with no outer inset strip or enclosing inner section boxes, keeps square left corners with no second left stroke beside the sheet divider, and lights its 1px right edge with radius `10`), switching over its unfocused `border` outline with no layout shift. The border clears after mouse presses outside the panel, `Esc` or worker focus moves, leader keys, and any key pressed in the panel. The Files, Changes, and PR panels do not get this focus border; [RECIPE.md](RECIPE.md#built-from) explains why.
 
 The board uses the Ledger look it shares with the separate PR viewer mod: hairline-ruled headings, columns split by hairlines, a status-colored bar on each card's left edge, and Geist Mono for counts and ids.
 A Today strip counts what was done today, what waits on you, what is working, what is ready to land (unmerged PRs and finished local-only branches waiting for landing approval), and what is blocked. Below it, a NEXT MOVE band appears only while in-flight work waits on an open decision, showing that decision with its options as answer drafts. Its first line names the card the decision belongs to, and clicking it brings that card into view on the board.

@@ -74,7 +74,7 @@ test("layouts/firstmate.json is a valid Herdr 0.1.20 main clone with Firstmate i
   assert.deepEqual(byId.get("sidebar-footer").size, { px: 32 });
   assert.equal(byId.has("usage"), false, "live-only token viewer block must stay out of the public layout");
 
-  // Work column: 46px fm-tabs, sheet work-body with margins, 8px work-bottom spacer, always-visible 28px workspace-status.
+  // Work column: 46px fm-tabs, sheet work-body with margins, 8px work-bottom spacer, always-visible 32px workspace-status.
   const work = byId.get("work");
   assert.deepEqual(work.children.map((c) => c.id), ["tabs", "work-body", "work-bottom", "status"]);
   const tabs = byId.get("tabs");
@@ -127,7 +127,7 @@ test("layouts/firstmate.json is a valid Herdr 0.1.20 main clone with Firstmate i
   // Bottom status bar stays always visible below the 8px sheet margin.
   assert.deepEqual(byId.get("work-bottom").size, { px: 8 });
   assert.deepEqual(byId.get("status").content, { mod: "workspace-status" });
-  assert.deepEqual(byId.get("status").size, { px: 28 });
+  assert.deepEqual(byId.get("status").size, { px: 32 });
   assert.notEqual(byId.get("status").hidden, true);
 
   // No local user paths leak into the public layout.

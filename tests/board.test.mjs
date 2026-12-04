@@ -2063,11 +2063,13 @@ async function tabs({ saved = null, checkMode = false, spaceList = [], paneList 
   let now = 1000;
   const scope = {
     View: class {}, div: element, svg: element, image: element, h_flex: element,
+    Button: { new: (id) => element().id(id) },
+    Scrollbar: { horizontal: (id) => element().id(`scrollbar-${id}`) },
     ScrollHandle: { new: () => { const handle = { scroll_to_item(idx) { scrolls.push({ handle, idx }); } }; return handle; } },
-    spaces: () => spaceList, panes: () => paneList, layout: () => rootLayout,
+    spaces: () => spaceList, panes: () => paneList, layout: () => rootLayout, layoutOptions: () => ({}),
     run: (action, args) => actions.push({ action, args }), openOverlay() {},
     theme: () => new Proxy({}, { get: () => "#808080" }), window: () => ({}),
-    shared: () => ["files", "changes"], settings: () => ({ zoom: 1 }),
+    shared: () => ["files", "changes"], setShared: () => null, settings: () => ({ zoom: 1 }),
     checking: () => checkMode, Date: { now: () => now },
     localStorage: { getItem(key) { storage.push(["get", key]); return saved; }, setItem(...args) { storage.push(["set", ...args]); } },
   };

@@ -961,16 +961,12 @@ export default class FmDecisions extends View {
           .bg(t.surface)
           .border(1)
           .border_color(t.border)
-          .child(div().text_size(14).font_semibold().text_color(t.foreground).child(
-            failedHomes.length ? "No questions in available homes" : "No question is waiting in chat",
-          ))
+          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("No question is waiting in chat"))
           .child(
             div()
               .text_size(12.5)
               .text_color(t.muted)
-              .child(failedHomes.length
-                ? "Refresh to check the remaining homes."
-                : "Firstmate is not currently waiting on a chat answer."),
+              .child("Firstmate is not currently waiting on a chat answer."),
           ),
       );
     }

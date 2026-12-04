@@ -1320,6 +1320,14 @@ test("FmDecisions names the failed home and its reason in the detail page and wh
   assert.match(app.byId("decisions-error-maple")?.text ?? "", /^Could not load chat questions for Maple: Unknown chat-asks schema fm-chat-asks\.v0/);
   assert.match(app.byId("decisions-error-cedar")?.text ?? "", /^Could not load chat questions for Cedar: Invalid JSON/);
   assert.match(app.byId("decisions-load-failed")?.text ?? "", /Resolve the state\/chat-asks\.json error above and click Refresh\./);
+
+  sources.set(asksFile(cedar), makeChatAsksJson([]));
+  app.press("r");
+  await app.flush();
+  assert.equal(app.byId("decisions-error-cedar"), undefined);
+  assert.match(app.byId("decisions-error-maple")?.text ?? "", /^Could not load chat questions for Maple: Unknown chat-asks schema fm-chat-asks\.v0/);
+  assert.equal(app.byId("decisions-load-failed"), undefined);
+  assert.equal(app.byId("decisions-empty")?.text, "No question is waiting in chat Firstmate is not currently waiting on a chat answer.");
 });
 
 test("FmDecisions displays ready homes before a peer read times out and ignores its late result", async () => {

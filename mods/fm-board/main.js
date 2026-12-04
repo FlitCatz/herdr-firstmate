@@ -4810,9 +4810,9 @@ export default class FmBoard extends View {
   }
 
   // A 1px frame whose color follows focus without layout shift. Inside a rounded wrapper it is a
-  // full perimeter rounded 10 px. Where the panel joins the sheet divider it sits flush like the bare
-  // Files and Changes panels: square left corners and only side edges, since the sheet draws the
-  // top and bottom.
+  // full perimeter rounded 10 px. Where the panel joins the sheet divider its left corners are square
+  // and it keeps only side edges, since the sheet draws the top and bottom; the left edge sits beside
+  // the divider so focus still shows there.
   panelFrame(el, t) {
     const focused = this.panelFocused();
     const joined = joinsSheetDivider(layout(), layoutOptions());

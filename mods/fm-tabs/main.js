@@ -279,12 +279,10 @@ export default class Tabs extends View {
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
-    // Keep room for the active tab before giving any of it to the panels.
+    // Panel labels give way before the active tab does; the panel buttons themselves always stay.
     const panelWidths = panelButtons.reduce((sum, entry) => sum + Number(entry[3]), 0);
-    const iconWidths = panelButtons.length * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
-    const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
-    const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
+    const tabWidth = tabRoom - (panelLabels ? panelWidths : panelButtons.length * 28);
     const narrowTab = tabWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -323,10 +321,10 @@ export default class Tabs extends View {
         .when(Boolean(program?.icon), (el) => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
-        .when(!squeeze && Boolean(c.zoomed), (el) => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
-        .when(!squeeze && c.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(!squeeze && (c.status === "blocked" || c.status === "done"), (el) => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active && !squeeze, (el) => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover((s) => s.text_color(ink))
+        .when(Boolean(c.zoomed), (el) => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
+        .when(c.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(c.status === "blocked" || c.status === "done", (el) => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(c.active, (el) => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover((s) => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
@@ -338,7 +336,7 @@ export default class Tabs extends View {
     this.syncPanel(space, panel, body, enabled, cx);
     const panelButton = (id, title, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
-      return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
+      return h_flex().id(`panel-${id}`).h(28).px(panelLabels ? 9 : 7).gap(6).flex_none().items_center().rounded(7)
         .accessibility_label(title).when(!panelLabels, (el) => el.tooltip(title))
         .text_size(12.5).when(on, (el) => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop)
@@ -369,7 +367,7 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
-        .when(panelIcons, (el) => el.children(panelButtons.map(([id, title, icon]) => panelButton(String(id), String(title), String(icon)))))
+        .children(panelButtons.map(([id, title, icon]) => panelButton(String(id), String(title), String(icon))))
         .when(w?.buttons, (el) => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))

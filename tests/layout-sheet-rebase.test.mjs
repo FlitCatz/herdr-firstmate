@@ -186,6 +186,7 @@ async function mountFmTabs({
   paneList = [],
   options = {},
   platform = "macos",
+  windowButtons = false,
   sharedMap = { layout: "firstmate", "workspace.panels": ["files", "changes"] },
   storageMap = {},
   checkMode = false,
@@ -240,7 +241,7 @@ async function mountFmTabs({
       blocked: "#e05252",
       done: "#3fb950",
     }),
-    window: () => ({ platform: currentPlatform, titlebar: "none", buttons: false, fullscreen: false, maximized: false }),
+    window: () => ({ platform: currentPlatform, titlebar: "none", buttons: windowButtons, fullscreen: false, maximized: false }),
     shared: (key) => sharedStore.get(key),
     setShared: (key, value) => { sharedStore.set(key, value); sharedWrites.push([key, value]); },
     settings: () => ({ zoom: 1 }),
@@ -435,7 +436,7 @@ test("fm-tabs restores Board and PR per space, collapses panel buttons on narrow
     ],
   );
 
-  // Responsive panel buttons: wide shows labels, medium collapses to icon-only with tooltips, very narrow hides them.
+  // Responsive panel buttons: wide shows labels, narrower widths collapse to icon-only with tooltips but keep every button.
   t.resizeRow(800);
   assert.equal(t.byId("panel-board").text, "Board");
   assert.equal(t.byId("panel-pr").text, "PR");
@@ -444,7 +445,11 @@ test("fm-tabs restores Board and PR per space, collapses panel buttons on narrow
   assert.equal(t.byId("panel-board").calls.find((c) => c[0] === "tooltip")?.[1], "Board");
   assert.equal(t.byId("panel-pr").calls.find((c) => c[0] === "tooltip")?.[1], "PR");
   t.resizeRow(200);
-  assert.equal(t.byId("panel-board"), undefined, "very narrow width protects active tab by hiding panel buttons");
+  for (const [id, title] of [["panel-pr", "PR"], ["panel-board", "Board"], ["panel-files", "Files"], ["panel-changes", "Changes"]]) {
+    assert.ok(t.byId(id), `very narrow width keeps ${id}`);
+    assert.equal(t.byId(id).text, "", `very narrow width shows ${id} icon-only`);
+    assert.equal(t.byId(id).calls.find((c) => c[0] === "tooltip")?.[1], title);
+  }
 
   // Check mode produces zero layout, shared, or storage side effects even when sidebar and margin disagree.
   byId.get("sidebar").hidden = true;
@@ -458,6 +463,71 @@ test("fm-tabs restores Board and PR per space, collapses panel buttons on narrow
   assert.deepEqual(checked.actions, []);
   assert.deepEqual(checked.sharedWrites, []);
   assert.deepEqual(checked.storageOps, []);
+});
+
+test("fm-tabs keeps panel buttons and active-tab affordances in a narrow Windows row with a full sidebar and caption buttons", async () => {
+  // Half of a 1280px screen beside the 268px sidebar leaves a ~372px tab row; the previous fm-tabs
+  // always offered PR, Board, Files and Changes plus the active tab's close, zoom and status marks.
+  const rootLayout = await loadRealLayout();
+  const byId = indexLayout(rootLayout).byId;
+  const panel = byId.get("panel");
+  const body = byId.get("panel-body");
+  assert.deepEqual(byId.get("sidebar").size, { px: 268 });
+  panel.hidden = true;
+  const tabsFor = (status) => [{
+    id: "s1",
+    active: true,
+    tabs: [
+      { id: "t1", name: "A long agent conversation title", named: true, active: true, zoomed: true, status },
+      { id: "t2", name: "Shell", named: true, active: false, zoomed: false, status: null },
+    ],
+  }];
+  const t = await mountFmTabs({ rootLayout, spaceList: tabsFor("working"), platform: "windows", windowButtons: true });
+  t.resizeRow(372);
+
+  for (const id of ["minimize", "maximize", "close-window"]) assert.ok(t.byId(id), `caption button ${id} renders`);
+  assert.deepEqual(
+    t.ids().filter((id) => id.startsWith("panel-")),
+    ["panel-pr", "panel-board", "panel-files", "panel-changes"],
+    "every enabled panel button stays in the narrow row",
+  );
+  for (const [id, title] of [["panel-pr", "PR"], ["panel-board", "Board"], ["panel-files", "Files"], ["panel-changes", "Changes"]]) {
+    assert.equal(t.byId(id).calls.find((c) => c[0] === "tooltip")?.[1], title, `${id} keeps its name as a tooltip`);
+  }
+
+  t.actions.length = 0;
+  t.click("panel-board");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(t.actions.map((a) => [a.action, a.args]))),
+    [["layout.select", { stack: "panel-body", child: "board" }], ["layout.show", { id: "panel" }]],
+  );
+  t.actions.length = 0;
+  t.click("panel-pr");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(t.actions.map((a) => [a.action, a.args]))),
+    [["layout.select", { stack: "panel-body", child: "pr" }], ["layout.show", { id: "panel" }]],
+  );
+  panel.hidden = false;
+  body.active = "pr";
+  t.redraw();
+  t.actions.length = 0;
+  t.click("panel-pr");
+  assert.deepEqual(JSON.parse(JSON.stringify(t.actions)), [{ action: "layout.hide", args: { id: "panel" } }]);
+
+  assert.ok(t.svgs().includes("mods/pane/unzoom.svg"), "squeezed active tab keeps the zoom mark");
+  assert.ok(t.svgs().includes("mods/workspace-chrome/spinner.svg"), "squeezed active tab keeps the working spinner");
+  t.actions.length = 0;
+  t.click("close-t1");
+  assert.deepEqual(JSON.parse(JSON.stringify(t.actions)), [{ action: "tab.close", args: { id: "t1" } }]);
+
+  for (const status of ["blocked", "done"]) {
+    t.setSpaces(tabsFor(status));
+    const dotColor = { blocked: "#e05252", done: "#3fb950" }[status];
+    assert.ok(
+      t.redraw().some((n) => n.calls.some((c) => c[0] === "bg" && c[1] === dotColor)),
+      `squeezed active tab keeps the ${status} status dot`,
+    );
+  }
 });
 
 test("fm-tabs toggles an open panel closed, preserves saved PR across layouts without a PR slot, and works in a top row beside a sibling block", async () => {

@@ -4839,8 +4839,8 @@ export default class FmBoard extends View {
     // Highest priority first; equal or unset priorities keep backlog order (sort is stable).
     const rank = (c) => c.priority ?? Infinity;
     if (id === "done" && all.some((c) => (c.mate ?? c.primary) !== (all[0].mate ?? all[0].primary))) {
-      // Oldest first. An undated card whose record is still active just finished; an undated Done
-      // record is history.
+      // Oldest first. An undated card whose record is still active has a merged PR the backlog has
+      // not yet recorded as done, so it is the newest; an undated Done record is history.
       const day = (c) => c.completedOn ?? (c.recordDone ? "" : "9999");
       all.sort((a, b) => day(a).localeCompare(day(b)));
     }

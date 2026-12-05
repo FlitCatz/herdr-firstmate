@@ -641,21 +641,31 @@ function detailPr(detail) {
 }
 
 function columnOf(record, task) {
-  const state = task?.current_state?.state;
+  let state = task?.current_state?.state;
   // No Failed column: Firstmate reports a failure in chat and acts on it, so a failed card waits in Blocked, marked "Failed".
   if (state === "failed") return "blocked";
-  if (state === "done" || record?.state === "done") return "done";
-  if (task?.hints?.pending_decision) return "parked";
-  if (task?.hints?.blocked_event) return "blocked";
+  if (record?.state === "done" || record?.merged) return "done";
+  if (state !== "done") {
+    if (task?.hints?.pending_decision) return "parked";
+    if (task?.hints?.blocked_event) return "blocked";
+  }
   // Firstmate cannot observe Codex, but hc can: trust only an explicit working report.
   if (state === "unknown" && task?.core_status === "working") return "working";
   // Codex on hc never reports its own state; fall back to the worker's last status event.
   if (state === "unknown") {
     const last = /^([a-z-]+)/.exec(task?.hints?.last_event_text ?? "")?.[1];
-    if (last === "done") return task?.pr?.url || branchReady(record, task) ? "review" : "paused";
+    if (last === "done") state = "done";
     if (last === "needs-decision") return "parked";
     if (last === "blocked" || last === "paused" || last === "working") return last;
     if (last === "resolved") return "working";
+  }
+  // Worker completion can precede landing. Only explicit merge evidence can close the card here.
+  if (state === "done") {
+    const detail = task?.current_state?.detail;
+    const pr = validPrUrl(task?.pr?.url) ?? validPrUrl(record?.pr_url) ?? detailPr(detail);
+    if (pr && /^(?:run passed|checks green): PR merged(?:$| · | \()/.test(detail ?? "")) return "done";
+    if (pr || branchReady(record, task)) return "review";
+    return record?.hold_reason ? "held" : "paused";
   }
   if (["blocked", "paused", "parked", "unknown", "working"].includes(state)) return state;
   if (record?.state === "queued") {
@@ -1306,11 +1316,12 @@ function cardsFrom(snapshot, mate = null, primary = null) {
   const cards = pairs.map(({ record, task }) => {
     const ownColumn = columnOf(record, task);
     // A done item's backlog record keeps its last hold text as history, and a finished worker's log
-    // can still list decisions; neither is awaiting an answer, so a done card shows neither.
+    // can still list decisions; neither is awaiting an answer, so a done card shows neither, and a
+    // finished worker's card in a live column shows no worker decisions.
     const done = ownColumn === "done";
     const holdReason = done ? "" : record?.hold_reason || "";
     // Every decision the worker's status log still holds open, in the snapshot's order: newest last.
-    const openDecisions = done ? [] : (task?.hints?.open_decisions ?? []).map((d) => {
+    const openDecisions = done || task?.current_state?.state === "done" ? [] : (task?.hints?.open_decisions ?? []).map((d) => {
       const summary = String(d?.summary ?? "");
       return { key: String(d?.key ?? ""), verb: String(d?.verb ?? ""), summary, decision: parseDecision(summary) };
     });
@@ -4828,8 +4839,8 @@ export default class FmBoard extends View {
     // Highest priority first; equal or unset priorities keep backlog order (sort is stable).
     const rank = (c) => c.priority ?? Infinity;
     if (id === "done" && all.some((c) => (c.mate ?? c.primary) !== (all[0].mate ?? all[0].primary))) {
-      // Oldest first. An undated card whose record is still active just finished; an undated Done
-      // record is history.
+      // Oldest first. An undated card whose record is still active has a merged PR the backlog has
+      // not yet recorded as done, so it is the newest; an undated Done record is history.
       const day = (c) => c.completedOn ?? (c.recordDone ? "" : "9999");
       all.sort((a, b) => day(a).localeCompare(day(b)));
     }

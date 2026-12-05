@@ -372,21 +372,16 @@ test("released holds stay unanswerable while pending holds keep their choices in
   assert.equal(option("opt-card:maple-future-options-A")?.click, null);
 });
 
-test("a finished task (current_state done) hides both retained hold options and stale open_decisions", async () => {
+test("a completed backlog item with a finished worker hides retained hold options and stale open decisions", async () => {
   const snap = cloneSnapshot();
   const baseDone = makeDoneTemplate(snap);
   const workerTemplate = structuredClone(snap.tasks.find((t) => t.id === "maple-preview-screen"));
   snap.backlog.records.push({
     ...baseDone,
     id: "maple-finished-worker",
-    title: "Finished PR awaiting merge",
+    title: "Completed work with retained decisions",
     repo: "maple-workshop",
     kind: "ship",
-    state: "in_flight",
-    checked: false,
-    done: null,
-    current_role: "worker",
-    completion: { date: null, verb: null },
     hold_kind: "captain",
     hold_reason: "Pick API shape | A: Flat | B: Nested | Recommended: A",
     hold_bucket: null,
@@ -413,4 +408,48 @@ test("a finished task (current_state done) hides both retained hold options and 
   assert.deepEqual(b.ids.filter((x) => x.includes("maple-finished-worker") && x.startsWith("opt-")), []);
   assert.ok(!b.ids.includes("open-maple-finished-worker-0"));
   assert.doesNotMatch(b.text("card-maple-finished-worker"), /Flat|Nested|Old1|Old2|Recommended:/);
+});
+
+test("an in-flight item with a finished worker hides the worker's stale open decisions", async () => {
+  const snap = cloneSnapshot();
+  const workerTemplate = structuredClone(snap.tasks.find((t) => t.id === "maple-preview-screen"));
+  snap.backlog.records.push({
+    ...makeDoneTemplate(snap),
+    id: "maple-finished-worker",
+    title: "Finished PR awaiting merge",
+    repo: "maple-workshop",
+    kind: "ship",
+    state: "in_flight",
+    checked: false,
+    done: null,
+    current_role: "worker",
+    completion: { date: null, verb: null },
+    hold_kind: null,
+    hold_reason: null,
+    hold_bucket: null,
+    captain_actionable: false,
+    order: 98,
+  });
+  snap.tasks.push({
+    ...workerTemplate,
+    id: "maple-finished-worker",
+    pr: { url: "https://github.com/FlitCatz/maple-workshop/pull/99", source: "status_event", head: null },
+    current_state: { state: "done", source: "status-log", detail: "Checks passed", raw: "state: done", observed_at: "2026-11-11T05:00:00Z", freshness: "fresh" },
+    hints: {
+      pending_decision: false,
+      blocked_event: false,
+      open_decisions: [{ key: "stale-key", verb: "needs-decision", summary: "Stale question | A: Old1 | B: Old2" }],
+      scout_report_present: false,
+      last_event_text: "done: PR ready",
+    },
+  });
+
+  const b = await mountBoard({ snapshot: snap });
+  const card = b.view.cards.find((c) => c.id === "maple-finished-worker");
+  assert.equal(card.column, "review");
+  assert.equal(card.openDecisions.length, 0);
+  assert.deepEqual(b.ids.filter((x) => x.includes("maple-finished-worker") && x.startsWith("opt-")), []);
+  assert.ok(!b.ids.includes("open-maple-finished-worker-0"));
+  assert.doesNotMatch(b.text("card-maple-finished-worker"), /Stale question|Old1|Old2/);
+  assert.doesNotMatch(b.ids.includes("next-move-card") ? b.text("next-move-card") : "", /maple-finished-worker/);
 });

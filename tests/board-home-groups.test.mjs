@@ -1072,15 +1072,18 @@ test("Done cap across multiple homes keeps newest completion dates and a termina
   // Reused terminal belonging to mateHome is not shown as live on main's dup-live card.
   assert.ok(!b.ids.includes("live-dup-live"), "mismatched firstmate.home terminal must not attach to another home's card");
 
-  // A worker that just finished has no completion date yet and counts as the newest.
-  const orphan = { ...mainTask, id: "just-finished", current_state: { ...mainTask.current_state, state: "done" } };
-  await b.reload({ nextSnapshot: makeSnapshot(HOME, mainRecords, [mainTask, orphan]) });
-  assert.deepEqual(b.item("list-done").childIds.slice(0, 2), ["card-just-finished", "card-main-newest"]);
+  // A just-merged PR without a backlog completion date counts as the newest.
+  const merged = {
+    ...mainTask, id: "just-merged", pr: { url: "https://code.example.invalid/maple-workshop/pull/32" },
+    current_state: { ...mainTask.current_state, state: "done", detail: "checks green: PR merged (ci monitor ended)" },
+  };
+  await b.reload({ nextSnapshot: makeSnapshot(HOME, mainRecords, [mainTask, merged]) });
+  assert.deepEqual(b.item("list-done").childIds.slice(0, 2), ["card-just-merged", "card-main-newest"]);
 
   // Undated Done records are history: 22 of them never push a dated card out of the 20 shown.
   const undated = mateRecords.map((r) => ({ ...r, completion: { date: null, verb: null } }));
   await b.reload({ nextHomeSnapshots: { "mate-old": makeSnapshot(mateHome, undated) } });
-  assert.deepEqual(b.item("list-done").childIds.slice(0, 2), ["card-just-finished", "card-main-newest"]);
+  assert.deepEqual(b.item("list-done").childIds.slice(0, 2), ["card-just-merged", "card-main-newest"]);
 });
 
 const mateLine = (id) => `- ${id} - Fictional mate (home: /fictional/mates/${id}; scope: s; projects: p; added 2026-11-26)`;

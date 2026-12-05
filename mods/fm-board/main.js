@@ -641,21 +641,31 @@ function detailPr(detail) {
 }
 
 function columnOf(record, task) {
-  const state = task?.current_state?.state;
+  let state = task?.current_state?.state;
   // No Failed column: Firstmate reports a failure in chat and acts on it, so a failed card waits in Blocked, marked "Failed".
   if (state === "failed") return "blocked";
-  if (state === "done" || record?.state === "done") return "done";
-  if (task?.hints?.pending_decision) return "parked";
-  if (task?.hints?.blocked_event) return "blocked";
+  if (record?.state === "done" || record?.merged) return "done";
+  if (state !== "done") {
+    if (task?.hints?.pending_decision) return "parked";
+    if (task?.hints?.blocked_event) return "blocked";
+  }
   // Firstmate cannot observe Codex, but hc can: trust only an explicit working report.
   if (state === "unknown" && task?.core_status === "working") return "working";
   // Codex on hc never reports its own state; fall back to the worker's last status event.
   if (state === "unknown") {
     const last = /^([a-z-]+)/.exec(task?.hints?.last_event_text ?? "")?.[1];
-    if (last === "done") return task?.pr?.url || branchReady(record, task) ? "review" : "paused";
+    if (last === "done") state = "done";
     if (last === "needs-decision") return "parked";
     if (last === "blocked" || last === "paused" || last === "working") return last;
     if (last === "resolved") return "working";
+  }
+  // Worker completion can precede landing. Only explicit merge evidence can close the card here.
+  if (state === "done") {
+    const detail = task?.current_state?.detail;
+    const pr = validPrUrl(task?.pr?.url) ?? validPrUrl(record?.pr_url) ?? detailPr(detail);
+    if (pr && /^(?:run passed|checks green): PR merged(?:$| · | \()/.test(detail ?? "")) return "done";
+    if (pr || branchReady(record, task)) return "review";
+    return record?.hold_reason ? "held" : "paused";
   }
   if (["blocked", "paused", "parked", "unknown", "working"].includes(state)) return state;
   if (record?.state === "queued") {

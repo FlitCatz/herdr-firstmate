@@ -372,21 +372,16 @@ test("released holds stay unanswerable while pending holds keep their choices in
   assert.equal(option("opt-card:maple-future-options-A")?.click, null);
 });
 
-test("a finished task (current_state done) hides both retained hold options and stale open_decisions", async () => {
+test("a completed backlog item with a finished worker hides retained hold options and stale open decisions", async () => {
   const snap = cloneSnapshot();
   const baseDone = makeDoneTemplate(snap);
   const workerTemplate = structuredClone(snap.tasks.find((t) => t.id === "maple-preview-screen"));
   snap.backlog.records.push({
     ...baseDone,
     id: "maple-finished-worker",
-    title: "Finished PR awaiting merge",
+    title: "Completed work with retained decisions",
     repo: "maple-workshop",
     kind: "ship",
-    state: "in_flight",
-    checked: false,
-    done: null,
-    current_role: "worker",
-    completion: { date: null, verb: null },
     hold_kind: "captain",
     hold_reason: "Pick API shape | A: Flat | B: Nested | Recommended: A",
     hold_bucket: null,

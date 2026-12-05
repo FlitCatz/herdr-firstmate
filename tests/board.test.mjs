@@ -3120,6 +3120,7 @@ test("NEXT MOVE hides when the only remaining holds are queued or the in-flight 
     // Task metadata can outlast the current backlog state. A matching decision is insufficient.
     record(s, "maple-button-labels").state = "queued";
     const preview = s.tasks.find((t) => t.id === "maple-preview-screen");
+    record(s, "maple-preview-screen").state = "done";
     preview.current_state.state = "done";
     preview.hints.open_decisions = labels.hints.open_decisions;
   }) });
@@ -3417,7 +3418,39 @@ test("preview props open Focus on a card or point at one, for screenshots withou
   assert.equal(ring, theme.blocked);
 });
 
-test("local-only done tasks count as Ready to land until landed, while PR and scout cases stay unchanged", async () => {
+test("worker completion keeps unfinished work in live Kanban columns", async () => {
+  const tasks = ["ship-ready", "ship-held", "ship-paused", "closed-work"].map((id) => ({
+    id, kind: "ship", mode: "no-mistakes",
+    current_state: { state: "done" },
+  }));
+  tasks[0].pr = { url: "https://code.example.invalid/maple-workshop/pull/31" };
+  const records = tasks.map(({ id }) => ({
+    id, state: id === "closed-work" ? "done" : "in_flight",
+    repo: "maple-workshop", title: id, structured: true,
+  }));
+  records[1].hold_kind = "external";
+  records[1].hold_reason = "Waiting for the vendor release";
+  records.push({
+    id: "ship-dependent", state: "queued", repo: "maple-workshop", title: "ship-dependent", structured: true,
+    unresolved_blocker_ids: ["ship-held"],
+  });
+
+  const b = await board({ snapshot: { schema: "fm-fleet-snapshot.v1", fm_home: HOME, tasks, backlog: { records } } });
+  assert.deepEqual(Object.fromEntries(b.view.cards.map(({ id, column }) => [id, column])), {
+    "ship-ready": "review",
+    "ship-held": "held",
+    "ship-paused": "paused",
+    "closed-work": "done",
+    "ship-dependent": "queued",
+  });
+  assert.match(b.text("waits-ship-dependent"), /Waits on ship-held/);
+  assert.match(b.text("head-review"), /Review 1$/);
+  assert.match(b.text("head-held"), /Held 1$/);
+  assert.match(b.text("head-paused"), /Paused 1$/);
+  assert.match(b.text("head-done"), /Done 1$/);
+});
+
+test("finished branches and open pull requests count as Ready to land until landed", async () => {
   const makeTask = (id, { kind = "ship", mode = "local-only", state = "done", detail = "ready", prUrl = null, lastEvent = "" } = {}) => ({
     id, kind, project: `${HOME}/projects/maple-workshop`, branch: `fm/${id}`, harness: "claude", backend: "hc",
     mode, yolo: false, spawn_gen: "s1", remote: null, secondmate_projects: [],
@@ -3437,11 +3470,15 @@ test("local-only done tasks count as Ready to land until landed, while PR and sc
     makeTask("pr-open", { mode: "no-mistakes", state: "done", detail: "checks green: PR ready", prUrl: "https://github.com/FlitCatz/maple-workshop/pull/91" }),
     makeTask("pr-merged", { mode: "no-mistakes", state: "done", detail: "run passed: PR merged", prUrl: "https://github.com/FlitCatz/maple-workshop/pull/92" }),
     makeTask("pr-review-col", { mode: "no-mistakes", state: "unknown", detail: "", prUrl: "https://github.com/FlitCatz/maple-workshop/pull/93", lastEvent: "done: PR ready" }),
+    makeTask("pr-recorded", { mode: "no-mistakes" }),
+    makeTask("merge-recorded", { mode: "no-mistakes", state: "unknown" }),
     makeTask("scout-done", { kind: "scout", mode: "", state: "done", detail: "report ready" }),
     makeTask("scout-local-mode", { kind: "scout", mode: "local-only", state: "done", detail: "report ready" }),
   ];
   const records = tasks.map((t) => ({
     id: t.id, state: t.id === "local-landed" ? "done" : "in_flight", kind: t.kind, repo: "maple-workshop", title: t.id, structured: true,
+    pr_url: t.id === "pr-recorded" ? "https://code.example.invalid/maple-workshop/pull/95" : null,
+    merged: t.id === "merge-recorded" ? "2026-11-17" : null,
   }));
   const theme = { blocked: "#c93c2c", done: "#16a34a" };
   const b = await board({
@@ -3451,8 +3488,8 @@ test("local-only done tasks count as Ready to land until landed, while PR and sc
   const card = (id) => b.view.cards.find((c) => c.id === id);
   const badge = (id) => b.items.find((x) => x.id === `ready-${id}`);
 
-  // Local-only done & not landed -> Ready branch in the same column/styling as PR waiting.
-  assert.equal(card("local-ready").column, "done");
+  // Local-only done & not landed -> Review with the same styling as PR waiting.
+  assert.equal(card("local-ready").column, "review");
   assert.equal(card("local-ready").branchReady, true);
   assert.equal(card("local-ready").prWaiting, false);
   assert.equal(badge("local-ready")?.text, "Ready branch");
@@ -3473,28 +3510,31 @@ test("local-only done tasks count as Ready to land until landed, while PR and sc
   assert.equal(card("local-working").column, "working");
   assert.equal(card("local-working").branchReady, false);
 
-  // PR cases unchanged.
-  assert.equal(card("pr-open").column, "done");
+  // An open PR stays in Review until it merges.
+  assert.equal(card("pr-open").column, "review");
   assert.equal(card("pr-open").prWaiting, true);
   assert.equal(card("pr-open").branchReady, false);
   assert.equal(badge("pr-open")?.text, "PR waiting");
   assert.equal(badge("pr-open")?.calls.findLast((c) => c[0] === "text_color")?.[1], theme.blocked);
+  assert.equal(card("pr-merged").column, "done");
   assert.equal(card("pr-merged").prWaiting, false);
   assert.equal(badge("pr-merged"), undefined);
   assert.equal(card("pr-review-col").column, "review");
   assert.equal(card("pr-review-col").prWaiting, false);
   assert.equal(card("pr-review-col").branchReady, false);
+  assert.equal(card("pr-recorded").column, "review");
+  assert.equal(card("merge-recorded").column, "done");
 
-  // Scout done without PR -> Done, not ready.
-  assert.equal(card("scout-done").column, "done");
+  // A scout without a recorded completion or a branch stays in Paused.
+  assert.equal(card("scout-done").column, "paused");
   assert.equal(card("scout-done").prWaiting, false);
   assert.equal(card("scout-done").branchReady, false);
   assert.equal(badge("scout-done"), undefined);
-  assert.equal(card("scout-local-mode").column, "done");
+  assert.equal(card("scout-local-mode").column, "paused");
   assert.equal(card("scout-local-mode").branchReady, false);
 
-  // Ready to land counts: local-ready (1) + local-codex-ready (1) + pr-open (1) + pr-review-col (1) = 4.
-  assert.match(b.text("today-ready"), /^Ready to land 4\s*$/);
+  // Each of the five Review cards counts once, even if it also has a readiness badge.
+  assert.match(b.text("today-ready"), /^Ready to land 5\s*$/);
   assert.deepEqual([...b.view.nodeStatus(card("local-ready"), theme, true)], ["Ready branch", theme.done]);
   assert.deepEqual([...b.view.nodeStatus(card("pr-open"), theme, true)], ["PR waiting", theme.done]);
 });

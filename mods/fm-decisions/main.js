@@ -1,9 +1,9 @@
 // Independent List-first decision popup for questions Firstmate is currently waiting on in chat.
 // Opened via `mod.open:fm-decisions` (optional Cmd+K or Command Palette). Reads only the main-owned
-// `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) file — not captain holds or Board snapshots.
+// `<home>/state/chat-asks.json` (`fm-chat-asks.v1`) files from the configured primary homes.
 // Submits the formatted single-line `[Chat answer] <id>: ...` reply directly via guarded
 // `hc send --json -- <terminal> <text>` (no `--force`, no clipboard, no `terminal.paste`)
-// to the single unambiguous live Firstmate terminal verified from the configured home's session lock
+// to the single unambiguous live Firstmate terminal verified from the question's home session lock
 // holder, while its agent status is `idle`, `done`, or `working`. Submitting a reply does not itself
 // resolve an ask or merge PRs, and adds no new storage, shared Board command, or sync contract.
 import { View, div } from "gpui-kit";
@@ -22,10 +22,9 @@ import {
 import {
   formatChatAnswer,
   handlePopupKey,
-  normalizeHome,
   parseChatAsks,
   parseHcSendResult,
-  resolveHomeFromLayout,
+  resolveHomes,
 } from "./state.js";
 
 // Public-safe blank default; set locally to your Firstmate home path if opening the popup
@@ -58,24 +57,26 @@ export default class FmDecisions extends View {
     this.listScroll = ScrollHandle.new();
     this.detailScroll = ScrollHandle.new();
 
-    this.homePath = normalizeHome(props()?.home) || resolveHomeFromLayout(layout()) || normalizeHome(DEFAULT_HOME);
-
+    this.homes = resolveHomes(props(), layout(), DEFAULT_HOME).map((home) => ({
+      ...home,
+      items: [],
+      loaded: false,
+      pendingRefresh: false,
+      lastRefresh: 0,
+      updatedAt: "",
+      error: null,
+      /** @type {{ timer: any } | null} */
+      activeRefresh: null,
+      /** @type {any} */
+      stateWatch: null,
+    }));
     this.items = [];
-    this.loaded = false;
-    this.loading = false;
-    this.pendingRefresh = false;
-    this.lastRefresh = 0;
-    this.updatedAt = "";
-    this.error = null;
     this.sendError = "";
     this.sending = false;
-    /** @type {{ timer: any } | null} */
-    this.activeRefresh = null;
-    /** @type {any} */
-    this.stateWatch = null;
     this.closed = false;
 
     this.view = "list";
+    this.selectedHome = null;
     /** @type {string | null} */
     this.selectedKey = null;
     /** @type {string | null} */
@@ -128,15 +129,17 @@ export default class FmDecisions extends View {
       if (!this.closed && !this.editorFocused) this.handle.focus();
     });
 
-    if (this.homePath) this.startLiveSync(cx);
+    if (this.homes.length) this.startLiveSync(cx);
   }
 
   close() {
     this.closed = true;
-    this.activeRefresh?.timer?.cancel?.();
-    this.activeRefresh = null;
-    try { this.stateWatch?.cancel?.(); } catch {}
-    this.stateWatch = null;
+    for (const home of this.homes) {
+      home.activeRefresh?.timer?.cancel?.();
+      home.activeRefresh = null;
+      try { home.stateWatch?.cancel?.(); } catch {}
+      home.stateWatch = null;
+    }
     try { this.replyInput?.release?.(); } catch {}
   }
 
@@ -183,43 +186,54 @@ export default class FmDecisions extends View {
     cx.timer.every(REFRESH_FALLBACK_MS, (cx) => {
       if (!this.closed) this.refresh(cx);
     });
-    const stateDir = `${this.homePath}/state`;
+    for (const home of this.homes) this.watchHome(home, cx);
+  }
+
+  watchHome(home, cx) {
+    const stateDir = `${home.homePath}/state`;
     const asksPath = `${stateDir}/chat-asks.json`;
     cx.spawn(async (cx) => {
       while (!this.closed) {
-        const watch = watchFolder(stateDir);
-        this.stateWatch = watch;
         try {
-          const changed = await watch;
+          home.stateWatch = watchFolder(stateDir);
+          const changed = await home.stateWatch;
           if (this.closed || !changed?.length) break;
           if (changed.some((p) => p === stateDir || p === asksPath || String(p).endsWith("/chat-asks.json"))) {
-            this.refresh(cx, { force: true });
+            this.refreshHome(home, cx, true);
           }
         } catch {
           break;
+        } finally {
+          home.stateWatch = null;
         }
       }
     });
   }
 
-  fm(script, args, opts) {
-    const root = this.homePath;
-    return exec("/usr/bin/env", [`FM_HOME=${root}`, `${root}/bin/${script}`, ...args], { cwd: root, ...opts });
+  fm(homePath, script, args, opts) {
+    return exec("/usr/bin/env", [`FM_HOME=${homePath}`, `${homePath}/bin/${script}`, ...args], { cwd: homePath, ...opts });
   }
 
-  async loadAsks() {
-    if (!this.homePath) throw new Error("Firstmate home not configured");
-    const raw = await readTextFile(`${this.homePath}/state/chat-asks.json`);
+  async loadAsks(home) {
+    const { id: homeId, label: homeLabel, homePath } = home;
+    const raw = await readTextFile(`${homePath}/state/chat-asks.json`);
     const parsed = parseChatAsks(raw);
     if (!parsed.ok) throw new Error(parsed.error);
-    return parsed;
+    return {
+      updatedAt: parsed.updatedAt,
+      items: parsed.asks.map((ask) => ({
+        ...ask,
+        askKey: JSON.stringify([homePath, ask.askKey]),
+        homeId,
+        homeLabel,
+        homePath,
+      })),
+    };
   }
 
-  applyAsks({ asks, updatedAt }) {
-    this.items = asks;
-    this.updatedAt = updatedAt ?? "";
-    this.loaded = true;
-    this.error = null;
+  applyAsks(home, { items = [], updatedAt = "", error = null }) {
+    Object.assign(home, { items, updatedAt, error, loaded: true });
+    this.items = this.homes.flatMap((entry) => entry.items);
 
     // Keep cursor on a valid row in list view without altering selectedKey on detail view.
     if (this.items.length && !this.items.some((x) => x.askKey === this.cursorKey)) {
@@ -230,16 +244,6 @@ export default class FmDecisions extends View {
     if (this.editorFocused && !this.items.some((x) => x.askKey === this.selectedKey)) this.releaseEditor();
   }
 
-  // On bad JSON, unknown schema, or read error, clear rows so stale asks are never shown.
-  applyLoadError(e) {
-    this.items = [];
-    this.updatedAt = "";
-    this.loaded = true;
-    this.error = String(e?.message ?? e);
-    this.cursorKey = null;
-    if (this.editorFocused) this.releaseEditor();
-  }
-
   // blur() alone leaves the keyboard with the dialog, where no popup key handler hears it.
   releaseEditor() {
     this.replyInput.blur();
@@ -248,54 +252,52 @@ export default class FmDecisions extends View {
   }
 
   refresh(cx, { force = false } = {}) {
-    if (!this.homePath) return;
-    if (this.loading) {
-      if (force) this.pendingRefresh = true;
+    for (const home of this.homes) this.refreshHome(home, cx, force);
+  }
+
+  refreshHome(home, cx, force) {
+    if (home.activeRefresh) {
+      if (force) home.pendingRefresh = true;
       return;
     }
-    if (!force && Date.now() - this.lastRefresh < MIN_GAP_MS) return;
-    this.loading = true;
-    this.pendingRefresh = false;
+    if (this.closed || (!force && Date.now() - home.lastRefresh < MIN_GAP_MS)) return;
+    home.pendingRefresh = false;
     const token = { timer: null };
-    this.activeRefresh = token;
-    const isCurrent = () => !this.closed && this.activeRefresh === token;
+    home.activeRefresh = token;
+    const isCurrent = () => !this.closed && home.activeRefresh === token;
 
-    token.timer = cx.timer.after(REFRESH_TIMEOUT_MS, (cx) => {
-      if (!isCurrent()) return;
-      this.activeRefresh = null;
-      this.loading = false;
-      this.lastRefresh = Date.now();
-      this.applyLoadError("Refresh timed out");
+    const finish = (result, cx) => {
+      token.timer?.cancel?.();
+      home.activeRefresh = null;
+      home.lastRefresh = Date.now();
+      this.applyAsks(home, result);
       cx.notify();
+    };
+    token.timer = cx.timer.after(REFRESH_TIMEOUT_MS, (cx) => {
+      if (isCurrent()) finish({ error: "Refresh timed out" }, cx);
     });
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const loaded = await this.loadAsks();
+        const loaded = await this.loadAsks(home);
         if (!isCurrent()) return;
-        this.applyAsks(loaded);
+        finish(loaded, cx);
       } catch (e) {
         if (!isCurrent()) return;
-        this.applyLoadError(e);
+        finish({ error: String(e?.message ?? e) }, cx);
       }
-      if (!isCurrent()) return;
-      token.timer?.cancel?.();
-      this.activeRefresh = null;
-      this.loading = false;
-      this.lastRefresh = Date.now();
-      cx.notify();
-      if (this.pendingRefresh) {
-        this.pendingRefresh = false;
-        this.refresh(cx, { force: true });
-      }
+      if (home.pendingRefresh) this.refreshHome(home, cx, true);
     });
   }
 
   moveCursor(askKey) {
     this.cursorKey = askKey;
     const idx = this.items.findIndex((x) => x.askKey === askKey);
-    if (idx >= 0) this.listScroll.scroll_to_item(idx);
+    if (idx >= 0) {
+      const banners = this.homes.length > 1 ? this.homes.filter((home) => home.error).length : 0;
+      this.listScroll.scroll_to_item(idx + banners);
+    }
   }
 
   openDetail(askKey, cx) {
@@ -303,6 +305,7 @@ export default class FmDecisions extends View {
     const item = this.items.find((x) => x.askKey === askKey);
     if (!item) return;
     this.selectedKey = askKey;
+    this.selectedHome = this.homes.find((home) => home.homePath === item.homePath);
     this.cursorKey = askKey;
     this.view = "detail";
     this.detailScroll.scroll_to_item(0);
@@ -397,12 +400,12 @@ export default class FmDecisions extends View {
 
   // Configured-home live Firstmate lock holder -> single unambiguous live hc terminal via PID / ancestry.
   // Never routes by focused terminal, terminal name, or heuristic.
-  async firstmateTerminal() {
+  async firstmateTerminal(homePath) {
     try {
-      if (!this.homePath) {
+      if (!homePath) {
         return { ok: false, error: "Firstmate home not configured; nothing was sent." };
       }
-      const ready = await this.fm("fm-inbox.sh", ["ready"]);
+      const ready = await this.fm(homePath, "fm-inbox.sh", ["ready"]);
       if (ready.code !== 0) {
         return { ok: false, error: "Could not verify the live Firstmate lock; nothing was sent." };
       }
@@ -458,7 +461,9 @@ export default class FmDecisions extends View {
   sendReply(item, cx) {
     if (this.sending) return;
     // Captured before async lookup/re-read so a file reorder or change cannot misroute.
-    const { askKey, id } = item;
+    const { askKey, id, homePath } = item;
+    const home = this.homes.find((entry) => entry.homePath === homePath);
+    if (!home) return;
     const input = this.replyInputs.get(askKey);
     const formatted = formatChatAnswer(id, {
       free: input.free,
@@ -481,7 +486,7 @@ export default class FmDecisions extends View {
 
     const assertSafe = () => {
       if (this.closed) throw new Error("The popup closed, so nothing was sent.");
-      if (this.error) throw new Error(`Could not load chat questions, so nothing was sent: ${this.error}`);
+      if (home.error) throw new Error(`Could not load chat questions, so nothing was sent: ${home.error}`);
       if (!this.items.some((x) => x.askKey === askKey)) {
         throw new Error("This question changed or is no longer waiting in chat, so nothing was sent.");
       }
@@ -493,16 +498,16 @@ export default class FmDecisions extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const target = await this.firstmateTerminal();
+        const target = await this.firstmateTerminal(item.homePath);
         if (this.closed) return;
         if (!target.ok) throw new Error(target.error);
         try {
-          const loaded = await this.loadAsks();
+          const loaded = await this.loadAsks(home);
           if (this.closed) return;
-          this.applyAsks(loaded);
+          this.applyAsks(home, loaded);
         } catch (e) {
           if (this.closed) return;
-          this.applyLoadError(e);
+          this.applyAsks(home, { error: String(e?.message ?? e) });
         }
         assertSafe();
         const result = await exec("hc", ["send", "--json", "--", target.terminal, formatted.terminalLine]);
@@ -597,15 +602,17 @@ export default class FmDecisions extends View {
   }
 
   renderHeader(t) {
-    const countText = this.error
+    const loading = this.homes.some((home) => home.activeRefresh);
+    const unavailable = this.homes.length > 0 && this.homes.every((home) => home.error);
+    const countText = unavailable
       ? "Unavailable"
-      : this.loaded
+      : this.homes.some((home) => home.loaded && !home.error)
         ? `${this.items.length} waiting`
-        : this.loading
+        : loading
           ? "Loading…"
           : "Waiting in chat";
-    const updated = koreaDateTime(this.updatedAt);
-    const metaRight = this.error
+    const updated = this.homes.map((home) => koreaDateTime(home.updatedAt)).sort().at(-1);
+    const metaRight = unavailable
       ? this.pill("decisions-refresh-error", "Update failed", t, {
           color: t.ansi1,
           bg: t.ansi1 + "18",
@@ -701,7 +708,7 @@ export default class FmDecisions extends View {
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .tooltip("Refresh chat questions (r)")
               .on_click((_e, cx) => this.refresh(cx, { force: true }))
-              .child(this.loading ? "Refreshing…" : "Refresh"),
+              .child(loading ? "Refreshing…" : "Refresh"),
           )
           .child(
             div()
@@ -761,12 +768,21 @@ export default class FmDecisions extends View {
       );
   }
 
+  homeBadge(item, id, t) {
+    return h_flex().id(id).flex_none().max_w(136).gap(4).px(5).py(1).rounded(3).items_center()
+      .border(1).border_color(t.border).bg(t.surface)
+      .font_family(DATA_FONT).text_size(10).tooltip(`Home: ${item.homeLabel} (${item.homePath})`)
+      .child(div().min_w(0).truncate().text_color(t.muted).child(item.homeLabel));
+  }
+
   renderListRow(item, index, t) {
     const num = index + 1;
     const active = this.cursorKey === item.askKey;
+    const multiple = this.homes.length > 1;
+    const rowId = multiple ? `${item.homeId}/${item.id}` : item.id;
 
     return h_flex()
-      .id(`decision-row-${item.id}`)
+      .id(`decision-row-${rowId}`)
       .relative()
       .flex_none()
       .w_full()
@@ -784,7 +800,7 @@ export default class FmDecisions extends View {
       .on_click((_e, cx) => this.openDetail(item.askKey, cx))
       .child(
         div()
-          .id(`decision-bar-${item.id}`)
+          .id(`decision-bar-${rowId}`)
           .absolute()
           .left(0)
           .top(0)
@@ -820,7 +836,7 @@ export default class FmDecisions extends View {
           .gap(5)
           .child(
             div()
-              .id(`decision-row-title-${item.id}`)
+              .id(`decision-row-title-${rowId}`)
               .text_size(13.5)
               .font_semibold()
               .text_color(t.foreground)
@@ -829,7 +845,7 @@ export default class FmDecisions extends View {
           .when(Boolean(item.detail), (el) =>
             el.child(
               div()
-                .id(`decision-row-detail-${item.id}`)
+                .id(`decision-row-detail-${rowId}`)
                 .min_w(0)
                 .truncate()
                 .text_size(12)
@@ -842,10 +858,11 @@ export default class FmDecisions extends View {
               .gap(6)
               .items_center()
               .flex_wrap()
+              .when(multiple, (el) => el.child(this.homeBadge(item, `decision-home-${rowId}`, t)))
               .when(item.options.length > 0, (el) =>
                 el.child(
                   this.pill(
-                    `decision-opts-${item.id}`,
+                    `decision-opts-${rowId}`,
                     item.options.length === 1 ? "1 option" : `${item.options.length} options`,
                     t,
                     { color: t.muted, bg: t.surface, border: t.border },
@@ -854,7 +871,7 @@ export default class FmDecisions extends View {
               )
               .when(Boolean(item.recommended), (el) =>
                 el.child(
-                  this.pill(`decision-rec-${item.id}`, `Rec: ${item.recommended}`, t, {
+                  this.pill(`decision-rec-${rowId}`, `Rec: ${item.recommended}`, t, {
                     color: t.foreground,
                     bg: t.selected,
                     border: t.border,
@@ -864,7 +881,7 @@ export default class FmDecisions extends View {
               )
               .child(
                 div()
-                  .id(`decision-row-id-${item.id}`)
+                  .id(`decision-row-id-${rowId}`)
                   .font_family(DATA_FONT)
                   .text_size(10.5)
                   .text_color(t.dim)
@@ -894,7 +911,16 @@ export default class FmDecisions extends View {
       .py(14)
       .gap(8);
 
-    if (!this.homePath) {
+    const failedHomes = this.homes.filter((home) => home.error);
+    if (this.homes.length > 1) {
+      body.children(failedHomes.map((home) => this.renderErrorBanner(
+        `decisions-error-${home.id}`,
+        `Could not load chat questions for ${home.label}: ${home.error}`,
+        t,
+      )));
+    }
+
+    if (!this.homes.length) {
       body.child(
         v_flex()
           .id("decisions-no-home")
@@ -909,10 +935,12 @@ export default class FmDecisions extends View {
             div()
               .text_size(12.5)
               .text_color(t.muted)
-              .child("Show a layout whose fm-board block sets the home prop, or configure a local home default, so this popup can read state/chat-asks.json."),
+              .child("Open a layout with Firstmate homes configured on the Board, or set the popup's local home."),
           ),
       );
-    } else if (!this.loaded && this.loading) {
+    } else if (this.items.length) {
+      body.children(this.items.map((item, idx) => this.renderListRow(item, idx, t)));
+    } else if (this.homes.some((home) => !home.loaded && home.activeRefresh)) {
       body.child(
         div()
           .id("decisions-loading")
@@ -921,9 +949,9 @@ export default class FmDecisions extends View {
           .text_color(t.muted)
           .child("Loading chat questions…"),
       );
-    } else if (this.error) {
+    } else if (failedHomes.length === this.homes.length) {
       body.child(this.renderLoadFailed(t));
-    } else if (!this.items.length) {
+    } else {
       body.child(
         v_flex()
           .id("decisions-empty")
@@ -941,8 +969,6 @@ export default class FmDecisions extends View {
               .child("Firstmate is not currently waiting on a chat answer."),
           ),
       );
-    } else {
-      body.children(this.items.map((item, idx) => this.renderListRow(item, idx, t)));
     }
 
     const footer = h_flex()
@@ -977,6 +1003,7 @@ export default class FmDecisions extends View {
   renderDetailView(t) {
     const idx = this.items.findIndex((x) => x.askKey === this.selectedKey);
     const item = idx >= 0 ? this.items[idx] : null;
+    const loadError = this.selectedHome?.error;
 
     const backBar = h_flex()
       .id("decision-back-bar")
@@ -1014,7 +1041,7 @@ export default class FmDecisions extends View {
           .text_size(11)
           .text_color(t.dim)
           .child(
-            this.error
+            loadError
               ? "Could not load"
               : item
                 ? `#${idx + 1} of ${this.items.length} · Backspace`
@@ -1036,7 +1063,7 @@ export default class FmDecisions extends View {
         .py(16)
         .gap(12)
         .child(
-          this.error
+          loadError
             ? this.renderLoadFailed(t)
             : v_flex()
                 .id("decision-gone")
@@ -1161,6 +1188,7 @@ export default class FmDecisions extends View {
           .gap(6)
           .items_center()
           .flex_wrap()
+          .when(this.homes.length > 1, (el) => el.child(this.homeBadge(item, "decision-home-detail", t)))
           .child(
             div()
               .id("detail-ask-id")
@@ -1338,6 +1366,8 @@ export default class FmDecisions extends View {
     const t = theme();
     const rawSize = Number(settings()?.font_size);
     const baseSize = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(15, Math.max(12, rawSize)) : 13;
+    const errorHome = this.homes.length === 1 ? this.homes[0] : this.view === "detail" ? this.selectedHome : null;
+    const loadError = errorHome?.error;
 
     return v_flex()
       .id("fm-decisions-root")
@@ -1349,10 +1379,12 @@ export default class FmDecisions extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
       .child(this.renderHeader(t))
-      .when(Boolean(this.error), (el) =>
+      .when(Boolean(loadError), (el) =>
         el.child(this.renderErrorBanner(
           "decisions-error-banner",
-          `Could not load chat questions: ${this.error}`,
+          this.homes.length > 1
+            ? `Could not load chat questions for ${errorHome.label}: ${loadError}`
+            : `Could not load chat questions: ${loadError}`,
           t,
         )),
       )

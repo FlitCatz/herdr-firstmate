@@ -10,6 +10,38 @@ export function normalizeHome(raw) {
   return typeof raw === "string" ? raw.trim().replace(/(.)\/+$/, "$1") : "";
 }
 
+// Match fm-board's primary-home rules. Each mod is installed as a self-contained folder.
+function configuredPrimaries(entries) {
+  if (!Array.isArray(entries)) return [];
+  const ids = new Set();
+  const paths = new Set();
+  const homes = [];
+  for (const entry of entries) {
+    const { id, label, path } = entry ?? {};
+    const homePath = normalizeHome(path);
+    if (typeof id !== "string" || !/^[A-Za-z0-9._-]+$/.test(id) || ids.has(id)
+      || typeof label !== "string" || !label.trim() || !homePath.startsWith("/")
+      || /[\u0000-\u001f\u007f]/.test(homePath) || paths.has(homePath)) continue;
+    ids.add(id);
+    paths.add(homePath);
+    homes.push({ id, label: label.trim(), homePath });
+  }
+  return homes;
+}
+
+function findBoardConfig(node, select) {
+  if (!node || typeof node !== "object") return null;
+  if (node.content?.mod === "fm-board") {
+    const found = select(node.content.props);
+    if (found) return found;
+  }
+  for (const child of node.children ?? []) {
+    const found = findBoardConfig(child, select);
+    if (found) return found;
+  }
+  return null;
+}
+
 /**
  * Finds the Firstmate home path from the active layout's fm-board block, so fm-decisions works
  * via `mod.open:fm-decisions` without requiring duplicate layout configuration.
@@ -17,16 +49,19 @@ export function normalizeHome(raw) {
  * @returns {string}
  */
 export function resolveHomeFromLayout(node) {
-  if (!node || typeof node !== "object") return "";
-  if (node.content?.mod === "fm-board") {
-    const found = normalizeHome(node.content?.props?.home);
-    if (found) return found;
-  }
-  for (const child of node.children ?? []) {
-    const found = resolveHomeFromLayout(child);
-    if (found) return found;
-  }
-  return "";
+  return findBoardConfig(node, (props) => normalizeHome(props?.home)) ?? "";
+}
+
+export function resolveHomes(popupProps, activeLayout, defaultHome) {
+  const direct = configuredPrimaries(popupProps?.homes);
+  if (direct.length) return direct;
+  const fromBoard = findBoardConfig(activeLayout, (props) => {
+    const homes = configuredPrimaries(props?.homes);
+    return homes.length ? homes : null;
+  });
+  if (fromBoard) return fromBoard;
+  const homePath = normalizeHome(popupProps?.home) || resolveHomeFromLayout(activeLayout) || normalizeHome(defaultHome);
+  return homePath ? [{ id: "", label: "", homePath }] : [];
 }
 
 function oneLine(text) {

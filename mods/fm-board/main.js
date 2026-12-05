@@ -1316,11 +1316,12 @@ function cardsFrom(snapshot, mate = null, primary = null) {
   const cards = pairs.map(({ record, task }) => {
     const ownColumn = columnOf(record, task);
     // A done item's backlog record keeps its last hold text as history, and a finished worker's log
-    // can still list decisions; neither is awaiting an answer, so a done card shows neither.
+    // can still list decisions; neither is awaiting an answer, so a done card shows neither, and a
+    // finished worker's card in a live column shows no worker decisions.
     const done = ownColumn === "done";
     const holdReason = done ? "" : record?.hold_reason || "";
     // Every decision the worker's status log still holds open, in the snapshot's order: newest last.
-    const openDecisions = done ? [] : (task?.hints?.open_decisions ?? []).map((d) => {
+    const openDecisions = done || task?.current_state?.state === "done" ? [] : (task?.hints?.open_decisions ?? []).map((d) => {
       const summary = String(d?.summary ?? "");
       return { key: String(d?.key ?? ""), verb: String(d?.verb ?? ""), summary, decision: parseDecision(summary) };
     });

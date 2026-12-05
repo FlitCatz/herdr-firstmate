@@ -3120,7 +3120,6 @@ test("NEXT MOVE hides when the only remaining holds are queued or the in-flight 
     // Task metadata can outlast the current backlog state. A matching decision is insufficient.
     record(s, "maple-button-labels").state = "queued";
     const preview = s.tasks.find((t) => t.id === "maple-preview-screen");
-    record(s, "maple-preview-screen").state = "done";
     preview.current_state.state = "done";
     preview.hints.open_decisions = labels.hints.open_decisions;
   }) });

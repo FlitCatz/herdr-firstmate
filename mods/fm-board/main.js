@@ -1049,7 +1049,7 @@ function chainJoint(y) {
 }
 
 function chainShortId(id) {
-  return String(id ?? "").replace(/^[a-z]+-/, "");
+  return String(id ?? "").replace(/^.*:/, "").replace(/^[a-z]+-/, "");
 }
 
 function chainRoleColor(role, t) {
@@ -3973,7 +3973,7 @@ export default class FmBoard extends View {
 
   /** @param {any} comp @param {any} layout @param {Map<string, string>} laneRoles @param {boolean} dimLane @param {Record<string, `#${string}`>} t */
   renderChainStepper(comp, layout, laneRoles, dimLane, t) {
-    const RAIL = 40, RX = 28;
+    const RAIL = 50, RX = 28, branchX = 38;
     const spineSet = new Set(layout.spineIds);
     const segColor = (i) => chainEdgeColor({ u: layout.spineIds[i], v: layout.spineIds[i + 1] }, laneRoles, t);
     const isCross = (node) => (node.waitingIds ?? []).some((u) => {
@@ -3989,11 +3989,15 @@ export default class FmBoard extends View {
       step.nodes.forEach((n, k) => subrows.push({ n, lv: step.level, first: k === 0, spine: spineSet.has(n.key) }));
     }
 
+    const rowOf = new Map(subrows.map((s, i) => [s.n.key, i]));
+    const forkEnd = new Map();
+    const rails = subrows.map((s) => div().id(`chain-stepper-conn-${s.n.key}`)
+      .relative().w(RAIL).flex_none().when(dimLane, (e) => e.opacity(0.45)));
     const stepper = v_flex().id(`chain-stepper-${comp.id}`).gap(0);
     const byLevel = new Map();
     subrows.forEach((s, i) => {
       const isLastRow = i === subrows.length - 1;
-      const rail = div().relative().w(RAIL).flex_none().when(dimLane, (e) => e.opacity(0.45));
+      const rail = rails[i];
       if (s.first) {
         rail.child(div().absolute().left(0).top(12).font_family(DATA_FONT).text_size(this.fs(9))
           .text_color(t.dim).child(`L${s.lv}`));
@@ -4004,8 +4008,8 @@ export default class FmBoard extends View {
           const { c, o } = segColor(pos - 1);
           rail.child(div().absolute().left(RX).top(0).h(14).w(2).border_l(1).border_color(c).when(o < 1, (e) => e.opacity(o)));
         }
-        if (pos < layout.spineIds.length - 1 || !isLastRow) {
-          const { c, o } = pos < layout.spineIds.length - 1 ? segColor(pos) : { c: t.dim, o: 1 };
+        if (pos < layout.spineIds.length - 1) {
+          const { c, o } = segColor(pos);
           rail.child(div().absolute().left(RX).top(22).bottom(0).w(2).border_l(1).border_color(c).when(o < 1, (e) => e.opacity(o)));
         }
         const [, statusColor] = this.nodeStatus(s.n, t, true);
@@ -4013,30 +4017,42 @@ export default class FmBoard extends View {
         rail.child(div().absolute().left(RX - 4).top(14).w(9).h(9).rounded(5)
           .border(1.5).border_color(rc ?? statusColor).bg(rc ?? t.surface));
       } else {
-        const nextSpineIdx = layout.spineIds.findIndex((id) => (layout.levelOf.get(id) ?? 0) > s.lv);
-        const { c: railC, o: railO } = nextSpineIdx > 0 ? segColor(nextSpineIdx - 1) : { c: t.dim, o: 1 };
-        if (!isLastRow) {
-          rail.child(div().absolute().left(RX).top(0).bottom(0).w(2).border_l(1).border_color(railC).when(railO < 1, (e) => e.opacity(railO)));
-        } else {
-          rail.child(div().absolute().left(RX).top(0).h(18).w(2).border_l(1).border_color(railC).when(railO < 1, (e) => e.opacity(railO)));
+        const nextSpineIdx = layout.spineIds.findIndex((id) => (rowOf.get(id) ?? i) > i);
+        if (nextSpineIdx > 0) {
+          const { c, o } = segColor(nextSpineIdx - 1);
+          rail.child(div().absolute().left(RX).top(0).bottom(0).w(2).border_l(1).border_color(c).when(o < 1, (e) => e.opacity(o)));
         }
+
+        // Stretch through each intervening row so wrapped titles never break the fork.
+        const parents = (s.n.waitingIds ?? []).filter((id) => (rowOf.get(id) ?? i) < i);
+        const parent = parents.find((id) => spineSet.has(id)) ?? parents[0];
+        const start = rowOf.get(parent);
         const cross = isCross(s.n);
         const rc = chainRoleColor(laneRoles?.get(s.n.key) ?? null, t) ?? t.dim;
-        rail.child(div().absolute().top(18).left(RX).right(0).h(2).border_t(1).border_color(rc)
-          .when(cross, (e) => e.border_dashed()));
+        const j = chainJoint(18);
+        if (start !== undefined) {
+          const previous = forkEnd.get(parent);
+          if (previous === undefined && spineSet.has(parent)) {
+            rails[start].child(div().id(`chain-stepper-origin-${s.n.key}`).absolute()
+              .left(RX + 4).top(j.lineTop).w(branchX - RX - 4).h(2).border_t(1).border_color(rc)
+              .when(cross, (e) => e.border_dashed()));
+          }
+          // Siblings share the stem up to the preceding arrow.
+          for (let k = previous ?? start; k <= i; k++) {
+            const segment = div().id(`chain-stepper-fork-${s.n.key}-${subrows[k].n.key}`).absolute()
+              .left(branchX).top(k === (previous ?? start) ? j.lineTop : 0).w(2).border_l(1).border_color(rc)
+              .when(cross, (e) => e.border_dashed());
+            rails[k].child(k === i ? segment.h(j.lineTop) : segment.bottom(0));
+          }
+          forkEnd.set(parent, i);
+        }
+        rail.child(div().id(`chain-stepper-edge-${s.n.key}-line`).absolute().top(j.lineTop).left(branchX).right(j.headW).h(2)
+          .border_t(1).border_color(rc).when(cross, (e) => e.border_dashed()))
+          .child(svg("mods/fm-board/arrow-head.svg").id(`chain-stepper-edge-${s.n.key}-head`).absolute()
+            .right(0).top(j.headTop).w(j.headW).h(j.headH).text_color(rc));
       }
 
       const content = h_flex().flex_1().min_w(0).when(!isLastRow, (e) => e.pb(8));
-      if (!s.spine) {
-        const j = chainJoint(18);
-        const cross = isCross(s.n);
-        const rc = chainRoleColor(laneRoles?.get(s.n.key) ?? null, t) ?? t.dim;
-        content.child(div().id(`chain-stepper-conn-${s.n.key}`).relative().w(20).flex_none().when(dimLane, (e) => e.opacity(0.45))
-          .child(div().id(`chain-stepper-edge-${s.n.key}-line`).absolute().top(j.lineTop).left(0).right(j.headW).h(2)
-            .border_t(1).border_color(rc).when(cross, (e) => e.border_dashed()))
-          .child(svg("mods/fm-board/arrow-head.svg").id(`chain-stepper-edge-${s.n.key}-head`).absolute()
-            .right(0).top(j.headTop).w(j.headW).h(j.headH).text_color(rc)));
-      }
       const cd = this.renderChainNode(s.n, t, laneRoles, dimLane);
       if (!s.spine) {
         const forks = (s.n.waitingIds ?? []).filter((u) => spineSet.has(u));

@@ -4864,3 +4864,54 @@ test("Board panel-frame in the Firstmate sheet with Pane gaps Off squares top-le
   const viewerSplitCalls = viewerTree.node.kids[0].node.calls;
   assert.equal(viewerSplitCalls.findLast((c) => c[0] === "bg")?.[1], theme.background);
 });
+
+async function forkBoard(root) {
+  const records = [[root, []], ["A1", [root]], ["A2", ["A1"]], ["B1", [root]]]
+    .map(([id, blockers]) => ({
+      id, title: "Example", state: "queued", structured: true, repo: "demo", unresolved_blocker_ids: blockers,
+    }));
+  return board({ ui: { viewMode: "chains" }, snapshot: {
+    schema: "fm-fleet-snapshot.v1", fm_home: HOME, tasks: [], backlog: { records },
+  } });
+}
+
+test("Chains fork labels match the short parent id at both widths", async () => {
+  for (const [root, label] of [["home:tools:proj-task-a", "task-a"], ["scope:proj-task-a", "task-a"], ["R0", "R0"]]) {
+    const b = await forkBoard(root);
+    for (const width of [520, 960]) {
+      b.view.size = { width, height: 800 };
+      b.redraw();
+      const text = (id) => b.items.find((item) => item.id === id).text;
+      assert.ok(text(width < 720 ? "chain-node-B1" : "chain-branches-chain-1").includes(`forks from ${label}`), root);
+      assert.ok(text(`chain-node-${root}`).split(" ").includes(label));
+    }
+  }
+});
+
+test("Chains fork leaves L0, bypasses L1 and ends inside the common card gutter", async () => {
+  const b = await forkBoard("R0");
+  b.view.size = { width: 520, height: 800 };
+  b.redraw();
+  const item = (id) => b.items.find((el) => el.id === id);
+  const prop = (id, name) => item(id)?.calls.find(([key]) => key === name)?.[1];
+  const rail = (id) => `chain-stepper-conn-${id}`;
+  const segment = (id) => `chain-stepper-fork-B1-${id}`;
+  const origin = "chain-stepper-origin-B1";
+  assert.ok(item(rail("R0"))?.childIds.includes(origin), "arm starts on the parent rail");
+  assert.equal(prop(origin, "top"), 18);
+  assert.equal(prop(origin, "left"), 32);
+  const x = prop(origin, "left") + prop(origin, "w");
+  assert.ok(x > 32, "branch clears the spine dot");
+  for (const id of ["R0", "A1", "B1"]) {
+    assert.ok(item(rail(id)).childIds.includes(segment(id)));
+    assert.equal(prop(segment(id), "left"), x);
+    assert.equal(prop(segment(id), "top"), id === "R0" ? 18 : 0);
+    assert.equal(prop(segment(id), id === "B1" ? "h" : "bottom"), id === "B1" ? 18 : 0);
+    assert.equal(prop(rail(id), "w"), prop(rail("A1"), "w"));
+    assert.equal(prop(`chain-node-${id}`, "border"), 1);
+    assert.equal(prop(`chain-node-${id}`, "p"), 10);
+  }
+  assert.equal(prop("chain-stepper-edge-B1-line", "left"), x);
+  assert.ok(item(rail("B1")).childIds.includes("chain-stepper-edge-B1-head"));
+  assert.equal(prop("chain-stepper-edge-B1-head", "right"), 0);
+});

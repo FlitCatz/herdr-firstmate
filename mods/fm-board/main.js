@@ -3981,13 +3981,6 @@ export default class FmBoard extends View {
     const RX = 28, FORK_X = 38, FORK_STEP = 8, FORK_ENTRY = 12;
     const spineSet = new Set(layout.spineIds);
     const segColor = (i) => chainEdgeColor({ u: layout.spineIds[i], v: layout.spineIds[i + 1] }, laneRoles, t);
-    const isCross = (node) => (node.waitingIds ?? []).some((u) => {
-      const up = this.graph.nodes.get(u);
-      return Boolean(node.project && up?.project && node.project !== up.project);
-    }) || (node.blockingIds ?? []).some((d) => {
-      const dn = this.graph.nodes.get(d);
-      return Boolean(node.project && dn?.project && node.project !== dn.project);
-    });
 
     const subrows = [];
     for (const step of layout.steps) {
@@ -4060,20 +4053,26 @@ export default class FmBoard extends View {
       byLevel.get(s.lv).push(rowEl);
     });
 
-    const forkStyle = (rows) => {
-      const roles = rows.map((i) => laneRoles?.get(subrows[i].n.key));
-      const color = chainRoleColor(["selected", "upstream", "downstream"].find((role) => roles.includes(role)), t) ?? t.dim;
-      const cross = rows.every((i) => isCross(subrows[i].n));
-      return (el) => el.border_color(color).when(cross, (e) => e.border_dashed());
+    const forkStyle = (edges) => {
+      const { c, o } = edges.find((e) => e.o === 1) ?? edges[0];
+      const cross = edges.every((e) => e.cross);
+      return (el) => el.border_color(c).when(cross, (e) => e.border_dashed()).when(o < 1, (e) => e.opacity(o));
     };
     const entry = chainJoint(18), exit = chainJoint(30);
     for (const { start, children, x } of forkOf.values()) {
-      const { spine } = subrows[start];
+      const { n: up, spine } = subrows[start];
       const out = spine ? entry : exit;
+      const edges = children.map((row) => {
+        const { n } = subrows[row];
+        return {
+          ...chainEdgeColor({ u: up.key, v: n.key }, laneRoles, t),
+          cross: Boolean(n.project && up.project && n.project !== up.project),
+        };
+      });
       children.forEach((end, k) => {
         const id = subrows[end].n.key;
         // Siblings share the stem, so each stretch is styled for every card it still leads to.
-        const shared = forkStyle(children.slice(k));
+        const shared = forkStyle(edges.slice(k));
         if (k === 0) {
           const arm = div().id(`chain-stepper-origin-${id}`).absolute().top(out.lineTop).h(2).border_t(1);
           rails[start].child(shared(spine ? arm.left(RX + 4).w(x - RX - 4) : arm.left(x).right(0)));
@@ -4086,11 +4085,12 @@ export default class FmBoard extends View {
             .left(x).top(row === from ? fromY : 0).w(2).border_l(1));
           rails[row].child(row === end ? segment.h(entry.lineTop) : segment.bottom(0));
         }
-        const headColor = chainRoleColor(laneRoles?.get(id) ?? null, t) ?? t.dim;
-        rails[end].child(forkStyle([end])(div().id(`chain-stepper-edge-${id}-line`).absolute()
+        const { c, o } = edges[k];
+        rails[end].child(forkStyle([edges[k]])(div().id(`chain-stepper-edge-${id}-line`).absolute()
           .top(entry.lineTop).left(x).right(entry.headW).h(2).border_t(1)))
           .child(svg("mods/fm-board/arrow-head.svg").id(`chain-stepper-edge-${id}-head`).absolute()
-            .right(0).top(entry.headTop).w(entry.headW).h(entry.headH).text_color(headColor));
+            .right(0).top(entry.headTop).w(entry.headW).h(entry.headH)
+            .text_color(c).when(o < 1, (e) => e.opacity(o)));
       });
     }
     for (const [lv, rows] of byLevel) {

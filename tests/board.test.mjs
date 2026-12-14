@@ -5004,7 +5004,7 @@ test("a narrow Chains fork shows a highlighted sibling's whole path and dashes o
   narrow(b);
   assert.deepEqual(Array.from(b.view.matchIds()), order);
   b.hover("chain-node-C1", true);
-  assert.deepEqual([...colors(b, "C1")], [theme.accent], "C1's path is accented from R0 on");
+  assert.deepEqual([...colors(b, "C1")], [theme.working], "C1's upstream path is highlighted from R0 on");
   assert.ok(colors(b, "B1").has(theme.dim), "B1's own arrow stays dim");
   b.hover("chain-node-C1", false);
   assert.deepEqual([...colors(b, "C1")], [theme.dim]);
@@ -5029,4 +5029,32 @@ test("a narrow Chains side card that waits on nothing gets no incoming line or a
   assert.deepEqual(Array.from(b.view.matchIds()), ["R0", "S0", "A1", "A2"]);
   assert.match(b.text("chain-node-S0"), /joins A1 ↓/);
   assert.deepEqual(b.ids.filter((id) => /^chain-stepper-(origin|fork|edge)-/.test(id)), []);
+});
+
+test("a narrow Chains fork is colored and dashed for the dependency it draws, not for the card's other links", async () => {
+  const theme = { accent: "#61afef", working: "#e5c07b", ansi6: "#56b6c2", dim: "#6b7280" };
+  const look = (b, order, id) => {
+    const styles = traceFork(b, order, id).styles.flat();
+    const head = b.items.find((el) => el.id === `chain-stepper-edge-${id}-head`).calls.findLast(([key]) => key === "text_color")[1];
+    return { colors: [...new Set([...styles.map((p) => p.color), head])], dashed: [...new Set(styles.map((p) => p.dashed))] };
+  };
+
+  const order = ["R0", "A1", "A2", "C2", "A3"];
+  const b = await chainBoard([["R0", []], ["A1", ["R0"]], ["A2", ["A1"]], ["A3", ["A2"]], ["C2", ["R0", "A1"]]], theme);
+  narrow(b);
+  assert.deepEqual(Array.from(b.view.matchIds()), order);
+  assert.equal(traceFork(b, order, "C2").parent, "R0");
+  for (const [hovered, color] of [["A1", theme.dim], ["R0", theme.ansi6], ["C2", theme.working]]) {
+    b.hover(`chain-node-${hovered}`, true);
+    assert.deepEqual(look(b, order, "C2").colors, [color], `R0 to C2 while ${hovered} is hovered`);
+    b.hover(`chain-node-${hovered}`, false);
+  }
+
+  const joinOrder = ["R0", "A1", "B1", "A2", "B2", "A3"];
+  const joined = await chainBoard([["R0", []], ["A1", ["R0"]], ["A2", ["A1"]], ["A3", ["A2", "B2"]],
+    ["B1", ["R0"], "other"], ["B2", ["B1"], "other"]], theme);
+  narrow(joined);
+  assert.deepEqual(Array.from(joined.view.matchIds()), joinOrder);
+  assert.deepEqual(look(joined, joinOrder, "B1").dashed, [true], "R0 to B1 crosses projects");
+  assert.deepEqual(look(joined, joinOrder, "B2").dashed, [false], "B1 to B2 stays in one project although B2 joins another");
 });

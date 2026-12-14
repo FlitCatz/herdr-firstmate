@@ -4865,12 +4865,14 @@ test("Board panel-frame in the Firstmate sheet with Pane gaps Off squares top-le
   assert.equal(viewerSplitCalls.findLast((c) => c[0] === "bg")?.[1], theme.background);
 });
 
-async function forkBoard(root) {
-  const records = [[root, []], ["A1", [root]], ["A2", ["A1"]], ["B1", [root]]]
-    .map(([id, blockers]) => ({
-      id, title: "Example", state: "queued", structured: true, repo: "demo", unresolved_blocker_ids: blockers,
-    }));
-  return board({ ui: { viewMode: "chains" }, snapshot: {
+const forkBoard = (root) => chainBoard([[root, []], ["A1", [root]], ["A2", ["A1"]], ["B1", [root]]]);
+
+/** @param {[string, string[], string?][]} tasks each task's id, blockers and repo @param {any} [theme] */
+async function chainBoard(tasks, theme) {
+  const records = tasks.map(([id, blockers, repo = "demo"]) => ({
+    id, title: "Example", state: "queued", structured: true, repo, unresolved_blocker_ids: blockers,
+  }));
+  return board({ ...(theme && { theme }), ui: { viewMode: "chains" }, snapshot: {
     schema: "fm-fleet-snapshot.v1", fm_home: HOME, tasks: [], backlog: { records },
   } });
 }
@@ -4914,4 +4916,117 @@ test("Chains fork leaves L0, bypasses L1 and ends inside the common card gutter"
   assert.equal(prop("chain-stepper-edge-B1-line", "left"), x);
   assert.ok(item(rail("B1")).childIds.includes("chain-stepper-edge-B1-head"));
   assert.equal(prop("chain-stepper-edge-B1-head", "right"), 0);
+});
+
+// Every fork line of the narrow stepper as the pixels it covers, with each row drawn `rowH` tall,
+// plus the color and dash of each pixel.
+function rasterForks(b, order, rowH = 90) {
+  const item = (id) => b.items.find((el) => el.id === id);
+  const prop = (el, name) => el.calls.findLast(([key]) => key === name)?.[1];
+  const railW = prop(item(`chain-stepper-conn-${order[0]}`), "w");
+  const pixels = new Map();
+  order.forEach((id, row) => {
+    const rail = item(`chain-stepper-conn-${id}`);
+    assert.equal(prop(rail, "w"), railW, `${id}'s card starts at the common left edge`);
+    for (const childId of rail.childIds.filter((c) => /^chain-stepper-(origin|fork|edge)-/.test(c))) {
+      const el = item(childId);
+      if (childId.endsWith("-head")) continue;
+      const style = { color: prop(el, "border_color"), dashed: el.calls.some(([key]) => key === "border_dashed") };
+      const left = prop(el, "left"), top = prop(el, "top");
+      const flat = prop(el, "border_t") === 1;
+      const right = !flat ? left + 1 : prop(el, "right") !== undefined ? railW - prop(el, "right") : left + prop(el, "w");
+      const bottom = flat ? top + 1 : prop(el, "bottom") !== undefined ? rowH - prop(el, "bottom") : top + prop(el, "h");
+      for (let x = left; x < right; x++) {
+        for (let y = top; y < bottom; y++) {
+          const at = `${x},${row * rowH + y}`;
+          pixels.set(at, [...(pixels.get(at) ?? []), { flat, ...style }]);
+        }
+      }
+    }
+  });
+  return { pixels, railW, rowH };
+}
+
+// Follows the line into a card back to where it starts, going straight over a crossing.
+// Returns the row it starts in, whether that is at the card or at the spine dot, and its pixels.
+function traceFork(b, order, id) {
+  const { pixels, railW, rowH } = rasterForks(b, order);
+  let x = railW - 7, y = order.indexOf(id) * rowH + 18;
+  assert.ok(pixels.has(`${x},${y}`), `a line reaches ${id}`);
+  const path = [];
+  const has = (px, py, flat) => pixels.get(`${px},${py}`)?.some((p) => p.flat === flat);
+  while (has(x - 1, y, true)) { path.push([x, y]); x--; }
+  while (has(x, y - 1, false)) { path.push([x, y]); y--; }
+  path.push([x, y]);
+  const toCard = has(x + 1, y, true);
+  const step = toCard ? 1 : -1;
+  while (has(x + step, y, true)) { x += step; path.push([x, y]); }
+  return {
+    parent: order[Math.floor(y / rowH)],
+    from: toCard && x === railW - 1 ? "card" : !toCard && x === 32 ? "spine" : `loose end at ${x}`,
+    styles: path.map(([px, py]) => pixels.get(`${px},${py}`)),
+  };
+}
+
+const narrow = (b) => { b.view.size = { width: 520, height: 800 }; b.redraw(); };
+
+test("narrow Chains forks each trace back to their own parent when forks overlap", async () => {
+  const spine = [["R0", []], ["A1", ["R0"]], ["A2", ["A1"]], ["A3", ["A2"]]];
+  for (const [label, side, order, expected] of /** @type {[string, any[], string[], Record<string, [string, string]>][]} */ ([
+    ["consecutive levels", [["B1", ["R0"]], ["C2", ["A1"]]], ["R0", "A1", "B1", "A2", "C2", "A3"],
+      { B1: ["R0", "spine"], C2: ["A1", "spine"] }],
+    ["every level", [["B1", ["R0"]], ["C2", ["A1"]], ["D3", ["A2"]]], ["R0", "A1", "B1", "A2", "C2", "A3", "D3"],
+      { B1: ["R0", "spine"], C2: ["A1", "spine"], D3: ["A2", "spine"] }],
+    ["side card as parent", [["B1", ["R0"]], ["B2", ["B1"]]], ["R0", "A1", "B1", "A2", "B2", "A3"],
+      { B1: ["R0", "spine"], B2: ["B1", "card"] }],
+    ["side card as parent beside a sibling", [["B1", ["R0"]], ["C1", ["R0"]], ["B2", ["B1"]]], ["R0", "A1", "B1", "C1", "A2", "B2", "A3"],
+      { B1: ["R0", "spine"], C1: ["R0", "spine"], B2: ["B1", "card"] }],
+  ])) {
+    const b = await chainBoard([...spine, ...side]);
+    narrow(b);
+    assert.deepEqual(Array.from(b.view.matchIds()), order, label);
+    for (const [id, [parent, from]] of Object.entries(expected)) {
+      const traced = traceFork(b, order, id);
+      assert.deepEqual([traced.parent, traced.from], [parent, from], `${label}: ${id}`);
+    }
+    const { pixels } = rasterForks(b, order);
+    for (const id of ["A1", "A2", "A3"]) assert.ok(!b.ids.includes(`chain-stepper-edge-${id}-head`), `${label}: no fork arrow into ${id}`);
+    assert.ok([...pixels.keys()].every((at) => Number(at.split(",")[0]) >= 32), `${label}: forks stay clear of the spine`);
+  }
+});
+
+test("a narrow Chains fork shows a highlighted sibling's whole path and dashes only cross-project stretches", async () => {
+  const theme = { accent: "#61afef", working: "#e5c07b", ansi6: "#56b6c2", dim: "#6b7280" };
+  const order = ["R0", "A1", "B1", "C1", "A2"];
+  const tasks = (b1, c1) => [["R0", []], ["A1", ["R0"]], ["A2", ["A1"]], ["B1", ["R0"], b1], ["C1", ["R0"], c1]];
+  const colors = (b, id) => new Set(traceFork(b, order, id).styles.map((s) => s.map((p) => p.color)).filter((c) => c.length === 1).flat());
+  const b = await chainBoard(/** @type {any} */ (tasks("demo", "demo")), theme);
+  narrow(b);
+  assert.deepEqual(Array.from(b.view.matchIds()), order);
+  b.hover("chain-node-C1", true);
+  assert.deepEqual([...colors(b, "C1")], [theme.accent], "C1's path is accented from R0 on");
+  assert.ok(colors(b, "B1").has(theme.dim), "B1's own arrow stays dim");
+  b.hover("chain-node-C1", false);
+  assert.deepEqual([...colors(b, "C1")], [theme.dim]);
+
+  const dashes = (board, id) => {
+    const styles = traceFork(board, order, id).styles.filter((s) => s.length === 1).map(([p]) => p.dashed);
+    return { arrow: styles[0], trunk: styles.at(-1) };
+  };
+  for (const [b1, c1, trunk] of /** @type {[string, string, boolean][]} */ ([
+    ["demo", "demo", false], ["other", "demo", false], ["demo", "other", false], ["other", "other", true],
+  ])) {
+    const mixed = await chainBoard(/** @type {any} */ (tasks(b1, c1)), theme);
+    narrow(mixed);
+    assert.deepEqual(dashes(mixed, "B1"), { arrow: b1 === "other", trunk }, `${b1}/${c1}: B1`);
+    assert.deepEqual(dashes(mixed, "C1"), { arrow: c1 === "other", trunk }, `${b1}/${c1}: C1`);
+  }
+});
+
+test("a narrow Chains side card that waits on nothing gets no incoming line or arrowhead", async () => {
+  const b = await chainBoard([["R0", []], ["S0", []], ["A1", ["R0", "S0"]], ["A2", ["A1"]]]);
+  narrow(b);
+  assert.deepEqual(Array.from(b.view.matchIds()), ["R0", "S0", "A1", "A2"]);
+  assert.match(b.text("chain-node-S0"), /joins A1 ↓/);
+  assert.deepEqual(b.ids.filter((id) => /^chain-stepper-(origin|fork|edge)-/.test(id)), []);
 });
